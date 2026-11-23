@@ -23,6 +23,9 @@ the app is DOWN and tries again (the wait doubles from `QNX_APP_RETRY` up to `QN
 itself once the master listed the key. Mounts: `/etc/qnx/config.env` (read-only), `/keys/key.json` (read-only,
 mode 600), `/data` (state and logs, `/data/client`). Nothing is baked into the image.
 
+Inside a container `./app.sh restart` restarts the services in place (the supervisor starts them again);
+`./app.sh stop` ends the supervisor and with it the container: use `docker stop` and `docker start` for that.
+
 ## Quick start B: on a host (no container)
 
 ```

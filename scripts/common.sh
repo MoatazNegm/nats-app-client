@@ -2,6 +2,8 @@
 # Reads config.env (or the file named in $QNX_CONFIG), gives PASS/FAIL helpers and the lab namespace helper.
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONF="${QNX_CONFIG:-$SKILL_DIR/config.env}"
+# (app) a relative QNX_CONFIG is read from the directory the command was given in (the entry scripts cd to their own first)
+case "$CONF" in /*) ;; *) [ -f "$CONF" ] || { [ -n "$OLDPWD" ] && [ -f "$OLDPWD/$CONF" ] && CONF="$OLDPWD/$CONF"; } ;; esac
 if [ ! -f "$CONF" ]; then
   echo "FAIL: no config file $CONF (copy config.env.example to config.env and fill the named values)"
   exit 2
