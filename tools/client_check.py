@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""client_check: health check of a client. One PASS/FAIL line per point, then RESULT; exit 0 or 1.
+A running client is judged from its own status file (no second connection with the same key is opened);
+a stopped one is checked by a short connection."""
+import argparse, asyncio, os, stat, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qnx_common import Refused, S, connect, lock_holder, pid_running, read_json
+from client import load_key_file
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--key-file", required=True)
+    ap.add_argument("--state-dir", required=True)
+    ap.add_argument("--no-release-check", action="store_true")
+    ap.add_argument("--ns-gone", action="store_true",
+                    help="set by check.sh (lab): the running client sits in a network namespace that is not the lab broker's present one")
+    a = ap.parse_args()
+    res = []
+    def point(ok, text, hint=""):
+        res.append(bool(ok))
+        print("%s: %s%s" % ("PASS" if ok else "FAIL", text, "" if ok or not hint else " -> " + hint))
+    kf = key = None
+    try:
+        mode = stat.S_IMODE(os.stat(a.key_file).st_mode)
+        point(mode == 0o600, "the key file is mode 600", "chmod 600 %s" % a.key_file)
+        kf, key = load_key_file(a.key_file, not a.no_release_check)
+        point(True, "the key file is a valid qnx-client-key/1 file for cid %s" % key.cid)
+    except OSError:
+        point(False, "the key file is there", "set QNX_KEY_FILE to the file you got from the user")
+    except Refused as r:
+        point(False, "the key file is valid (%s)" % r.code, "ask the user for a new key file; for release_mismatch install the named release")
+    running = bool(pid_running(os.path.join(a.state_dir, "client.pid")))   # the shared identity test
+    async def reach():
+        nc = await connect(kf["broker_url"], key, S.inbox(key.cid), ca_pem=kf["ca_pem"], name="qnx-client-check",
+                           allow_reconnect=False, connect_timeout=4)
+        await nc.close()
+    if running:
+        st = read_json(os.path.join(a.state_dir, "status.json")) or {}
+        point(True, "the client runs")
+        if a.ns_gone:
+            point(False, "the running client sits in the lab broker's present network namespace",
+                  "the lab namespace was made anew after this client started; it is cut off for good: ./run.sh stop, then ./run.sh start")
+        hint = "is the broker running? see client.log"
+        if not st.get("connected") and key:
+            # The running client is cut off. Does a NEW connection with the same key file get through? Then the
+            # broker is fine and it is the running process that is stale: it keeps the key file, the authority
+            # and (lab) the network namespace it was started with.
+            try:
+                asyncio.run(reach())
+                hint = ("a new connection with this key file gets through, the running client does not: it keeps the key "
+                        "file, the authority and (lab) the network namespace it was started with: ./run.sh stop, then ./run.sh start")
+            except Exception as e:
+                hint = "a new connection fails too (%s): is the broker running (its ./check.sh)? see client.log" % (
+                    str(e)[:60] or type(e).__name__)
+        point(st.get("connected"), "connected to the broker", hint)
+        point(st.get("registered"), "registered by its announce (%d announces so far)" % st.get("announces", 0),
+              "announce refused: %s" % (st.get("announce_code") or ("no answer; is the dispatcher running?" if st.get("connected")
+                                                                     else "not connected (see the line above)")))
+        print("INFO: in progress: %s; queued: %d; done: %d; results not yet acknowledged: %d" % (
+            st.get("running") or "-", len(st.get("queue", [])), len(st.get("done", [])), len(st.get("outbox", []))))
+    else:
+        held, hp, _ = lock_holder(os.path.join(a.state_dir, "client.pid"))   # one install, one client: the lock says more
+        point(False, "the client runs", "./run.sh start" if not held else
+              "a client of this install runs WITHOUT a pid file (pid %s holds the lock client.lock: still starting, or its "
+              "pid file was removed): ./run.sh stop ends it, then ./run.sh start" % (hp or "?"))
+        if key:
+            try:
+                asyncio.run(reach())
+                point(True, "the broker is reachable and accepts this key")
+            except Exception as e:
+                point(False, "the broker is reachable and accepts this key (%s)" % (str(e)[:60] or type(e).__name__),
+                      "Authorization Violation = the key is not in the master's applied list; other errors = broker down or wrong authority")
+    print("RESULT: %s (check)" % ("PASS" if all(res) else "FAIL"))
+    sys.exit(0 if all(res) else 1)
+
+if __name__ == "__main__":
+    main()

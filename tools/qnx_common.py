@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+"""qnx_common: shared code of the three NATS role skills (master, broker, client).
+
+The same file is shipped in each skill (tools/qnx_common.py); COMMON.sha256 names its hash.
+It holds: NKey handling (public keys, seeds read from mode-600 files only), the signed
+envelope of plan 11.4 with replay protection, canonical JSON, the coded-field checks,
+subject names of plan 18.7 and the TLS-pinned connection helper. No secret is ever
+printed or logged by this module.
+"""
+import base64, fcntl, hashlib, json, os, re, secrets, ssl, stat, sys, time
+
+_LIB = os.environ.get("QNX_PYLIB")
+if _LIB and _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+SCHEMA = "qnx/1"
+MAX_SKEW = 300            # seconds a clock may be off (plan 11.4)
+DEFAULT_TTL = 300         # life of a short message
+try:                      # lab only: QNX_SHORT_TTL can only SHORTEN the life of a short message, never lengthen it
+    DEFAULT_TTL = max(1, min(DEFAULT_TTL, int(os.environ.get("QNX_SHORT_TTL", DEFAULT_TTL))))
+except ValueError:
+    pass
+RESULT_TTL = 7 * 86400    # a result or a status lives as long as its task and at least this long: the broker
+                          # keeps it for a master that is away (18.6 step 7). A reuse is stopped by the master's
+                          # replay guard (it keeps the nonce that long) and by its "task still open" check.
+CHUNK = 256 * 1024        # raw bytes per file chunk (fits max_payload 1MB after base64)
+VOCAB = ["k1", "ui", "api", "lang.ar", "lang.en"]   # capability tags fixed by the master skill
+TAG_RE = re.compile(r"^[a-z0-9][a-z0-9.]{0,31}$")
+CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+CID_RE = re.compile(r"^[A-Z2-7]{12}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+KINDS_CLIENT = ("announce", "leave", "status", "result", "busy", "task_answer", "sess")
+KINDS_MASTER = ("keys", "task", "file", "withdraw", "pause", "notice", "ack")
+
+
+class Refused(Exception):
+    """A message or an input is refused. .code is a short coded reason."""
+    def __init__(self, code, detail=""):
+        super().__init__(code + (": " + detail if detail else ""))
+        self.code, self.detail = code, detail
+
+
+# ---------- small helpers ----------
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+def sha256hex(b):
+    return hashlib.sha256(b).hexdigest()
+
+def now():
+    return int(time.time())
+
+def b64e(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+def write_json(path, obj, mode=0o600):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+# ---------- pid files: "runs" means THIS process, not "some process with that number" ----------
+# A pid file can outlive its process (a KILL, a crash, a host reboot) and its number is then given to
+# another process. So every place that reads a pid file (entry scripts, start, stop, status, check, set-up,
+# the lab namespace helper) uses this ONE test, and nothing is signalled or entered that fails it.
+def proc_start(pid):
+    """Start time of a process (field 22 of /proc/PID/stat); None when it is gone or a zombie."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return None if rest[0] == "Z" else rest[19]
+    except (OSError, IndexError):
+        return None
+
+def write_pid(path):
+    """Write the pid file of THIS process: 'NUMBER start=TICKS' (its number and its start time). The second
+    word is no number on purpose: a habit like kill $(cat FILE) can then never signal a second process."""
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        f.write("%d start=%s\n" % (os.getpid(), proc_start(os.getpid())))
+    os.replace(tmp, path)
+
+def _own(words, home):
+    """The process id that WORDS ('NUMBER', 'NUMBER start=TICKS ...') name if that process runs, has that start
+    time (when one is named) and has an argument that is the directory HOME or a path inside it; else None."""
+    try:
+        pid = int(words[0])
+    except (ValueError, IndexError):
+        return None
+    start = proc_start(pid) if pid > 0 else None
+    if start is None or (len(words) > 1 and words[1] != "start=" + start):
+        return None
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            args = f.read().split(b"\0")[1:]
+        cwd = os.readlink("/proc/%d/cwd" % pid)
+    except OSError:
+        return None
+    for a in args:
+        a = a.decode("utf-8", "replace")
+        if a and not a.startswith("-"):
+            full = os.path.realpath(os.path.join(cwd, a))
+            if full == home or full.startswith(home + os.sep):
+                return pid
+    return None
+
+def pid_running(path):
+    """The process id a pid file names if THAT process runs, else None. It is that process when
+    (1) a process with the number exists and is no zombie, (2) the file names no start time or the
+    process has that start time ('NUMBER start=TICKS', written by write_pid; the server's own nats.pid and
+    the files of older versions hold the number alone), and (3) one of the arguments of the process
+    is the directory of the pid file or a path inside it (every program of the skills is started with
+    its own directory: --dir, --state-dir, the server with -c DIR/nats-server.conf)."""
+    try:
+        with open(path) as f:
+            words = f.read().split()
+    except (OSError, ValueError):        # (ValueError: a file that holds bytes outside UTF-8 names nobody)
+        return None
+    return _own(words, os.path.realpath(os.path.dirname(os.path.abspath(path))))
+
+# One install, one process. A pid file is written late (after the connection is up), so two starts at the same
+# moment both find "not running". The guard is therefore held by the PROCESS itself and not by a script:
+# dispatcher, master service, client and the lab namespace holder take an exclusive lock that is NOT waited for
+# (flock on NAME.lock beside their NAME.pid, kept open for the life of the process) before they read their
+# state or connect. A second one ends at once with "REFUSED: a ... of this install runs already", exit code 5.
+# The lock dies with the process (also after kill -9 or a host reboot): there is never a lock file to remove,
+# and no script ever removes one (a lock file that is there and not held means nothing).
+RUNS_ALREADY = 5                     # exit code of a program that is refused because its install has one already
+_HELD = {}                           # lock file -> the open file of the lock this process holds
+
+def lock_path(pidfile):
+    """service.pid -> service.lock (the lock file that belongs to a pid file)."""
+    return os.path.splitext(pidfile)[0] + ".lock"
+
+def lock_holder(pidfile):
+    """Is the single-instance lock of this pid file held right now? Returns (held, pid, start_id): pid is the
+    holder as the lock file names it, checked like a pid file (number, start time, directory argument), None
+    when it cannot be told; start_id is the word the start script gave the holder ('-' when none). Asked
+    without waiting and without taking the lock away from anybody (a shared lock, dropped at once)."""
+    try:
+        fd = os.open(lock_path(pidfile), os.O_RDONLY)
+    except OSError:
+        return False, None, "-"
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            words = os.read(fd, 200).decode("utf-8", "replace").split()
+            pid = _own(words[:2], os.path.realpath(os.path.dirname(os.path.abspath(pidfile))))
+            sid = words[2][3:] if pid and len(words) > 2 and words[2].startswith("id=") else "-"
+            return True, pid, sid
+        return False, None, "-"
+    finally:
+        os.close(fd)
+
+def single_instance(pidfile, what, stale=()):
+    """Call FIRST in a program that may run once per install (before it reads its state or connects). Takes the
+    lock of PIDFILE without waiting and keeps it until the process ends. When another process holds it, or the
+    pid file names a running process of this install that is not this one (a program of an older version, which
+    takes no lock), the process ends: 'REFUSED: a WHAT of this install runs already ...', exit code 5, and
+    nothing was touched. Otherwise this process is the one: it removes the pid file and the STALE files a run
+    before it left behind (only the holder may, so a start script never removes the file of a running one) and
+    writes 'NUMBER start=TICKS id=START_ID' into the lock file (QNX_START_ID: set by ./run.sh start, so the
+    script can tell its own process from one that another start made at the same moment)."""
+    lockf, f = lock_path(pidfile), None
+    for _ in range(5):               # a status or check that asks for the lock holds it for an instant: ask again
+        try:
+            fd = os.open(lockf, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            die("the lock file %s cannot be opened (%s); nothing was started" % (lockf, type(e).__name__))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.fstat(fd).st_ino == os.stat(lockf).st_ino:      # still the file of that name (not removed meanwhile)
+                f = fd
+                break
+        except OSError:
+            pass
+        os.close(fd)
+        time.sleep(0.04)
+    if f is None:
+        pid = lock_holder(pidfile)[1]
+        die("a %s of this install runs already (%sit holds the lock %s); nothing was started. One install, one %s: "
+            "./run.sh status, ./run.sh stop" % (what, "pid %d, " % pid if pid else "", lockf, what), RUNS_ALREADY)
+    other = pid_running(pidfile)
+    if other and other != os.getpid():
+        os.close(f)
+        die("a %s of this install runs already (pid %d, named by %s; it holds no lock: started by an older version "
+            "of the skill, or the lock file was removed under it); nothing was started. Stop it first: ./run.sh stop"
+            % (what, other, pidfile), RUNS_ALREADY)
+    for p in (pidfile,) + tuple(stale):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    os.ftruncate(f, 0)
+    os.write(f, ("%d start=%s id=%s\n" % (os.getpid(), proc_start(os.getpid()),
+                                          os.environ.get("QNX_START_ID") or "-")).encode())
+    _HELD[lockf] = f
+
+def append_line(path, obj, mode=0o600):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
+    with os.fdopen(fd, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(obj, sort_keys=True) + "\n")
+
+class Locked:
+    """with Locked(path): exclusive lock on path + '.lock' (tools of one role share files)."""
+    def __init__(self, path):
+        self.p = path + ".lock"
+    def __enter__(self):
+        self.f = open(self.p, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------- keys (NATS NKeys, user type) ----------
+def _nk():
+    import nkeys
+    return nkeys
+
+def _b32d(s):
+    return base64.b32decode(s + "=" * (-len(s) % 8))
+
+def pub_raw(pub):
+    """Raw 32 bytes of a user PUBLIC key; Refused if it is not one (a seed is refused)."""
+    nk = _nk()
+    if not isinstance(pub, str) or len(pub) != 56 or not pub.startswith("U"):
+        raise Refused("bad_public_key", "not a user public key (56 chars, starts with U)")
+    try:
+        raw = _b32d(pub)
+    except Exception:
+        raise Refused("bad_public_key", "not base32")
+    if len(raw) != 35 or raw[0] != nk.PREFIX_BYTE_USER or \
+            nk.crc16(raw[:-2]) != int.from_bytes(raw[-2:], "little"):
+        raise Refused("bad_public_key", "prefix or checksum")
+    return raw[1:33]
+
+def valid_pub(pub):
+    try:
+        pub_raw(pub)
+        return True
+    except Refused:
+        return False
+
+def cid_of(pub):
+    """cid = first 12 characters of the base32 sha256 of the user public key (plan 11.4)."""
+    pub_raw(pub)
+    return base64.b32encode(hashlib.sha256(pub.encode()).digest()).decode()[:12]
+
+def verify_sig(pub, msg, sig):
+    from nacl.signing import VerifyKey
+    try:
+        VerifyKey(pub_raw(pub)).verify(msg, b64d(sig))
+        return True
+    except Exception:
+        return False
+
+def new_seed():
+    """Make a new user key pair. Returns (seed_str, public_key). The caller stores the seed
+    in a mode-600 file at once and never prints it."""
+    from nacl.signing import SigningKey
+    nk = _nk()
+    seed = nk.encode_seed(bytes(SigningKey.generate()), nk.PREFIX_BYTE_USER).decode()
+    return seed, Key(seed).pub
+
+def read_secret_file(path):
+    st = os.stat(path)
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise Refused("key_file_mode", "%s must be mode 600" % path)
+    with open(path) as f:
+        return f.read().strip()
+
+def write_secret_file(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text + "\n")
+
+class Key:
+    """A signing key held in memory. repr() never shows the seed."""
+    def __init__(self, seed):
+        nk = _nk()
+        if not seed.startswith("SU"):
+            raise Refused("bad_seed", "not a user seed")
+        self._seed = seed
+        self._kp = nk.from_seed(bytearray(seed.encode()))
+        self.pub = self._kp.public_key.decode()
+        self.cid = cid_of(self.pub)
+    @classmethod
+    def from_file(cls, path):
+        return cls(read_secret_file(path))
+    def sign(self, msg):
+        return b64e(self._kp.sign(msg))
+    def seed_for_connect(self):
+        return self._seed
+    def __repr__(self):
+        return "<Key %s>" % self.pub
+
+
+# ---------- sequence numbers and replay guard ----------
+class SeqStore:
+    """Growing sequence numbers for one signer, kept in a file so that a restart keeps growing."""
+    def __init__(self, path=None):
+        self.path, self.last = path, 0
+    def next(self):
+        if not self.path:
+            self.last = max(self.last + 1, int(time.time() * 1e6))
+            return self.last
+        with Locked(self.path):
+            last = (read_json(self.path) or {}).get("last", 0)
+            n = max(last + 1, int(time.time() * 1e6))
+            write_json(self.path, {"last": n})
+            return n
+
+SEQ_ONLY = ("ack",)       # kinds sent very often (one per event): a reused envelope is refused by its sequence
+                          # number (replay_seq); its nonce is not kept, so the store does not grow with them
+
+class ReplayGuard:
+    """Refuses a nonce seen before and a sequence number that does not grow.
+    state = {signer: {"seq": {kind: last}, "nonces": {nonce: expires_at}}}; the owner saves it."""
+    def __init__(self, state=None):
+        self.state = state if state is not None else {}
+    def check(self, signer, kind, seq, nonce, expires_at, check_seq=True, t=None):
+        t = t or now()
+        s = self.state.setdefault(signer, {"seq": {}, "nonces": {}})
+        for n in [n for n, e in s["nonces"].items() if e < t - MAX_SKEW]:
+            del s["nonces"][n]
+        if nonce in s["nonces"]:
+            raise Refused("replay_nonce", "this envelope was seen before")
+        if check_seq and seq <= s["seq"].get(kind, 0):
+            raise Refused("replay_seq", "sequence number does not grow")
+        if check_seq and kind in SEQ_ONLY:
+            s["seq"][kind] = seq                # the growing number alone stops a reuse; no note per message
+            return
+        s["nonces"][nonce] = expires_at
+        if check_seq:
+            s["seq"][kind] = seq
+
+
+# ---------- the signed envelope (plan 11.4, 18.7) ----------
+ENV_FIELDS = ("schema", "kind", "cid", "task_id", "seq", "nonce", "issued_at", "expires_at",
+              "payload_sha256", "data")
+
+def seal(key, kind, data, seq, cid=None, task_id="", ttl=DEFAULT_TTL, expires_at=None, t=None):
+    """Build a NEW signed envelope. Every call makes a new nonce, sequence number and time,
+    so a repeated message (the 60 s announce for example) is never a reused envelope."""
+    t = t or now()
+    env = {"schema": SCHEMA, "kind": kind, "cid": cid if cid is not None else key.cid,
+           "task_id": task_id, "seq": seq.next(), "nonce": secrets.token_hex(12),
+           "issued_at": t, "expires_at": expires_at or t + ttl,
+           "payload_sha256": sha256hex(canon(data)), "data": data}
+    env["sig"] = key.sign(canon(env))
+    return env
+
+def open_env(env, pub, kind=None, guard=None, signer=None, cid=None, check_seq=True, t=None):
+    """Check an envelope against the signer's PUBLIC key; returns its data or raises Refused.
+    Order: shape, signature, kind, cid, payload hash, clock, expiry, replay."""
+    t = t or now()
+    if not isinstance(env, dict) or set(env) != set(ENV_FIELDS) | {"sig"} or env.get("schema") != SCHEMA:
+        raise Refused("bad_schema")
+    for k in ("seq", "issued_at", "expires_at"):
+        if not isinstance(env[k], int) or isinstance(env[k], bool):
+            raise Refused("bad_schema", k)
+    for k in ("kind", "cid", "task_id", "nonce", "payload_sha256", "sig"):
+        if not isinstance(env[k], str) or len(env[k]) > 200:
+            raise Refused("bad_schema", k)
+    body = {k: env[k] for k in ENV_FIELDS}
+    if not verify_sig(pub, canon(body), env["sig"]):
+        raise Refused("bad_signature")
+    if kind is not None and env["kind"] != kind:
+        raise Refused("bad_kind", env["kind"])
+    if cid is not None and env["cid"] != cid:
+        raise Refused("bad_cid")
+    if sha256hex(canon(env["data"])) != env["payload_sha256"]:
+        raise Refused("bad_payload_hash")
+    if env["issued_at"] > t + MAX_SKEW:
+        raise Refused("clock_skew")
+    if t > env["expires_at"]:
+        raise Refused("expired")
+    if guard is not None:
+        guard.check(signer or env["cid"], env["kind"], env["seq"], env["nonce"], env["expires_at"],
+                    check_seq=check_seq, t=t)
+    return env["data"]
+
+def result_expiry(task_expires_at=0, t=None):
+    """expires_at of a client's result or status envelope: never before its task ends, and at least
+    RESULT_TTL from now, so that a master that was away longer than a short message lives still takes it."""
+    return max(int(task_expires_at or 0), (t or now()) + RESULT_TTL)
+
+def loads(b):
+    try:
+        o = json.loads(b)
+    except Exception:
+        raise Refused("bad_json")
+    return o
+
+
+# ---------- coded fields (plan 14 U6: no free text from a client) ----------
+def check_tags(tags, vocab=None, what="capabilities"):
+    if not isinstance(tags, list) or len(tags) > 32 or len(set(tags)) != len(tags):
+        raise Refused("bad_" + what)
+    for x in tags:
+        if not isinstance(x, str) or not TAG_RE.match(x) or (vocab is not None and x not in vocab):
+            raise Refused("bad_" + what, str(x)[:40])
+    return tags
+
+def check_coded(o, depth=0):
+    """Only dict/list/int/bool and short code strings; anything like prose is refused."""
+    if depth > 4:
+        raise Refused("not_coded", "too deep")
+    if isinstance(o, bool) or isinstance(o, int):
+        return
+    if isinstance(o, str):
+        if not CODE_RE.match(o):
+            raise Refused("not_coded", "free text is not allowed")
+        return
+    if isinstance(o, list):
+        if len(o) > 500:
+            raise Refused("not_coded", "list too long")
+        for x in o:
+            check_coded(x, depth + 1)
+        return
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if not isinstance(k, str) or not CODE_RE.match(k):
+                raise Refused("not_coded", "key")
+            check_coded(v, depth + 1)
+        return
+    raise Refused("not_coded", type(o).__name__)
+
+OUTCOMES = ("pass", "fail", "blocked", "error")
+
+def result_hash(outcome, steps, findings):
+    return sha256hex(canon({"outcome": outcome, "steps": steps, "findings": findings}))
+
+def make_result(task_id, task_hash, outcome, steps=None, findings=None):
+    steps, findings = steps or [], findings or []
+    r = {"task_id": task_id, "task_hash": task_hash, "outcome": outcome, "steps": steps,
+         "findings": findings, "result_hash": result_hash(outcome, steps, findings)}
+    check_result(r)
+    return r
+
+def check_result(r):
+    """Result {task_id, task_hash, outcome, steps[{n,r}], findings[{code,step,sev}], result_hash}."""
+    if not isinstance(r, dict) or set(r) != {"task_id", "task_hash", "outcome", "steps", "findings",
+                                             "result_hash"}:
+        raise Refused("bad_result", "fields")
+    check_coded(r)
+    if r["outcome"] not in OUTCOMES or not ID_RE.match(str(r["task_id"])) or \
+            not HEX64_RE.match(str(r["task_hash"])):
+        raise Refused("bad_result", "outcome, task_id or task_hash")
+    if not isinstance(r["steps"], list) or not isinstance(r["findings"], list):
+        raise Refused("bad_result", "steps or findings")
+    for s in r["steps"]:
+        if not isinstance(s, dict) or set(s) != {"n", "r"} or not isinstance(s["n"], int):
+            raise Refused("bad_result", "step")
+    for f in r["findings"]:
+        if not isinstance(f, dict) or not set(f) <= {"code", "step", "sev"} or "code" not in f:
+            raise Refused("bad_result", "finding")
+    if r["result_hash"] != result_hash(r["outcome"], r["steps"], r["findings"]):
+        raise Refused("bad_result", "result_hash")
+    return r
+
+
+# ---------- tasks ----------
+def task_hash(name, description, needs, files, image_sha256=""):
+    return sha256hex(canon({"name": name, "description": description, "needs": sorted(needs),
+                            "files": sorted([[f["name"], f["sha256"], f["bytes"]] for f in files]),
+                            "image": image_sha256}))
+
+def check_task(d):
+    """Task {task_id, task_hash, name, description, needs[], files[{name,sha256,bytes}], expires_at}."""
+    if not isinstance(d, dict) or set(d) != {"task_id", "task_hash", "name", "description", "needs",
+                                             "files", "expires_at"}:
+        raise Refused("bad_task", "fields")
+    if not ID_RE.match(str(d["task_id"])) or not HEX64_RE.match(str(d["task_hash"])) or \
+            not isinstance(d["name"], str) or not NAME_RE.match(d["name"]) or \
+            not isinstance(d["description"], str) or len(d["description"]) > 2000 or \
+            not isinstance(d["expires_at"], int):
+        raise Refused("bad_task", "id, hash, name, description or expires_at")
+    check_tags(d["needs"], what="needs")
+    if not isinstance(d["files"], list) or len(d["files"]) > 64:
+        raise Refused("bad_task", "files")
+    seen = set()
+    for f in d["files"]:
+        if not isinstance(f, dict) or set(f) != {"name", "sha256", "bytes"} or \
+                not isinstance(f["name"], str) or not NAME_RE.match(f["name"]) or \
+                not HEX64_RE.match(str(f["sha256"])) or not isinstance(f["bytes"], int) or \
+                f["bytes"] < 0 or f["bytes"] > 32 * 1024 * 1024 or f["name"] in seen:
+            raise Refused("bad_task", "file entry")
+        seen.add(f["name"])
+    return d
+
+def chunks_of(path):
+    n = max(1, -(-os.path.getsize(path) // CHUNK))
+    with open(path, "rb") as f:
+        for i in range(n):
+            yield i, n, f.read(CHUNK)
+
+def check_chunk(c):
+    if not isinstance(c, dict) or set(c) != {"task_id", "name", "i", "n", "b64"} or \
+            not ID_RE.match(str(c["task_id"])) or not isinstance(c["name"], str) or \
+            not NAME_RE.match(c["name"]) or not isinstance(c["i"], int) or not isinstance(c["n"], int) \
+            or not 0 <= c["i"] < c["n"] <= 256 or not isinstance(c["b64"], str):
+        raise Refused("bad_chunk")
+    return c
+
+def store_chunk(root, c):
+    """Write one chunk under root/<task_id>/<name>.part<i>; join when the last one is there."""
+    d = os.path.join(root, c["task_id"])
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    with open(os.path.join(d, "%s.part%d" % (c["name"], c["i"])), "wb") as f:
+        f.write(b64d(c["b64"]))
+    parts = [os.path.join(d, "%s.part%d" % (c["name"], i)) for i in range(c["n"])]
+    if all(os.path.exists(p) for p in parts):
+        with open(os.path.join(d, c["name"]), "wb") as out:
+            for p in parts:
+                with open(p, "rb") as f:
+                    out.write(f.read())
+        for p in parts:
+            os.remove(p)
+
+def check_files(root, task):
+    """Every file of the manifest is present under root/<task_id> with its sha256 and size."""
+    for f in task["files"]:
+        p = os.path.join(root, task["task_id"], f["name"])
+        if not os.path.isfile(p):
+            raise Refused("missing_file", f["name"])
+        with open(p, "rb") as fh:
+            b = fh.read()
+        if len(b) != f["bytes"] or sha256hex(b) != f["sha256"]:
+            raise Refused("bad_file_hash", f["name"])
+
+
+# ---------- subjects (plan 18.7) ----------
+class S:
+    KEYS_SET = "qnx.m.keys.set"
+    TASK_PUT = "qnx.m.task.put"
+    TASK_FILE = "qnx.m.task.file"
+    TASK_WITHDRAW = "qnx.m.task.withdraw"
+    PAUSE = "qnx.m.pause"
+    NOTICE = "qnx.m.notice"
+    ACK = "qnx.m.ack"
+    EVT = "qnx.b.evt."
+    @staticmethod
+    def up(cid, what):
+        return "qnx.c.%s.up.%s" % (cid, what)
+    @staticmethod
+    def down(cid, what):
+        return "qnx.c.%s.down.%s" % (cid, what)
+    @staticmethod
+    def sess(cid, task_id):
+        return "qnx.c.%s.sess.%s" % (cid, task_id)
+    @staticmethod
+    def inbox(who):
+        return "_INBOX.%s" % who
+
+
+# ---------- connection: TLS first, certificate authority pinned, key proof by NKey ----------
+def tls_context(ca_file=None, ca_pem=None):
+    if not ca_file and not ca_pem:
+        raise Refused("no_ca", "a certificate authority to pin is required")
+    ctx = ssl.create_default_context(cafile=ca_file, cadata=ca_pem)   # ONLY this authority
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = True
+    return ctx
+
+async def _quiet(e):
+    pass
+
+async def connect(url, key, inbox, ca_file=None, ca_pem=None, name="qnx", **kw):
+    """Connect to the broker. Only tls:// is accepted; the TLS handshake comes first (the server's
+    INFO line is read inside TLS); the authority is pinned; the key is proven by signing the
+    server's challenge (the seed never leaves this process)."""
+    import nats
+    if not url.startswith("tls://"):
+        raise Refused("tls_only", "the broker address must start with tls://")
+    kw.setdefault("error_cb", _quiet)          # callers log coded lines themselves; nothing is printed
+    kw.setdefault("connect_timeout", 5)
+    kw.setdefault("max_reconnect_attempts", -1)
+    kw.setdefault("reconnect_time_wait", 1)
+    kw.setdefault("tls_handshake_first", True)  # plan 11.4: nothing is sent or read before the TLS handshake
+    co = nats.connect(url, tls=tls_context(ca_file, ca_pem), name=name, nkeys_seed_str=key.seed_for_connect(),
+                      inbox_prefix=inbox.encode(), **kw)
+    if kw.get("allow_reconnect") is False:               # a one-shot connection never waits for a broker that is away
+        import asyncio
+        return await asyncio.wait_for(co, kw["connect_timeout"] * 2)
+    return await co
+
+async def request_json(nc, subject, obj, timeout=5):
+    m = await nc.request(subject, canon(obj), timeout=timeout)
+    return loads(m.data)
+
+def die(msg, rc=2):
+    sys.stderr.write("REFUSED: %s\n" % msg)
+    sys.exit(rc)
+
+if __name__ == "__main__":
+    # qnx_common.py pid FILE  : print the process id when the pid file names a running process of its own
+    #   directory (pid_running), exit code 0; print nothing and exit code 1 otherwise.
+    # qnx_common.py lock FILE : FILE is a pid file. When the single-instance lock that belongs to it (NAME.lock) is
+    #   held: print 'PID START_ID' of the holder ('?' for a holder that cannot be named), exit code 0; print
+    #   nothing and exit code 1 when nobody holds it. Both are used by scripts/common.sh.
+    if len(sys.argv) == 3 and sys.argv[1] == "pid":
+        _pid = pid_running(sys.argv[2])
+        if _pid:
+            print(_pid)
+        sys.exit(0 if _pid else 1)
+    if len(sys.argv) == 3 and sys.argv[1] == "lock":
+        _held, _pid, _sid = lock_holder(sys.argv[2])
+        if _held:
+            print("%s %s" % (_pid or "?", _sid))
+        sys.exit(0 if _held else 1)
+    sys.stderr.write("usage: qnx_common.py pid FILE | lock FILE\n")
+    sys.exit(2)
