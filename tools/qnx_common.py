@@ -7,7 +7,11 @@ envelope of plan 11.4 with replay protection, canonical JSON, the coded-field ch
 subject names of plan 18.7 and the TLS-pinned connection helper. No secret is ever
 printed or logged by this module.
 """
-import base64, fcntl, hashlib, json, os, re, secrets, ssl, stat, sys, time
+import base64, fcntl, hashlib, json, logging, os, re, secrets, ssl, stat, sys, time
+
+# Python 3.11+ logs a harmless asyncio warning on every TLS connection that ends ("returning true from
+# eof_received() has no effect when using ssl"); it would land in the middle of the PASS/FAIL lines. (app)
+logging.getLogger("asyncio").setLevel(logging.ERROR)
 
 _LIB = os.environ.get("QNX_PYLIB")
 if _LIB and _LIB not in sys.path:

@@ -105,9 +105,11 @@ class Client:
                     self.stop.set()
         async def disc():
             self.info.update(connected=False, registered=False); self.save()
+            self.log("disconnected from the broker (it is tried again by itself)")
         async def reco():
             self.auth_errors = 0
             self.info["connected"] = True
+            self.log("connected again: announcing again, holding", len(self.holding()))
             asyncio.ensure_future(self.announce())            # after a reconnect: announce again, with holding
         try:
             probe = await connect(self.kf["broker_url"], self.key, S.inbox(self.cid), ca_pem=self.kf["ca_pem"],
@@ -119,6 +121,8 @@ class Client:
             self.info["refused"] = "connect_failed"; self.save()
             die("cannot connect: %s" % (str(e)[:120] or type(e).__name__), 4)
         self.info["connected"] = True
+        self.log("client up: connected to", self.kf["broker_url"], "as", self.cid, "capabilities", ",".join(self.caps),
+                 "queue", len(self.st["queue"]), "running", self.st["running"] or "-")
         write_pid(self.p("client.pid"))                   # number + start time: the identity test of every reader
         await self.nc.subscribe(S.down(self.cid, "*"), queue="one", cb=self.on_down)
         for s in (signal.SIGTERM, signal.SIGINT):
@@ -130,6 +134,7 @@ class Client:
             t.cancel()
         if self.proc and self.proc.returncode is None:
             self.proc.kill()
+        self.log("stop: leaving the broker; queue kept on disk:", len(self.st["queue"]), "running:", self.st["running"] or "-")
         if self.nc.is_connected:
             try:
                 self.left = True
@@ -151,8 +156,12 @@ class Client:
         d = {"capabilities": self.caps, "client_version": CLIENT_VERSION, "holding": self.holding(),
              "terms_sha256": self.terms}
         try:
+            was = self.info.get("registered")
             res = loads((await self.nc.request(S.up(self.cid, "announce"), self.sealed("announce", d), timeout=5)).data)
             self.info["registered"] = bool(res.get("ok"))
+            if self.info["registered"] != was:
+                self.log("announce answered by the broker: registered" if res.get("ok") else
+                         "announce answered by the broker: NOT registered, code %s" % res.get("code", ""))
             self.info["announces"] += 1
             self.info["announce_code"] = res.get("code", "")
         except Exception as e:
@@ -228,6 +237,7 @@ class Client:
                 state, place = ("started", 0) if idle else ("queued", len(self.st["queue"]))
                 self.save()
                 self.wake.set()
+                self.log("task taken", tid, "needs", ",".join(d["needs"]), "->", state, "place", place, "(own queue: %d)" % len(self.st["queue"]))
         except Refused as r:
             state, reason = "refused", r.code
             self.log("task refused", r.code)
@@ -297,6 +307,7 @@ class Client:
                                   task_id=tid, expires_at=result_expiry(task["expires_at"])), timeout=5)
         except Exception:
             pass
+        self.log("task started", tid)
         env = dict(os.environ, QNX_TASK_ID=tid, QNX_TASK_DIR=self.p("tasks", tid))
         server, res = None, None
         if "k1" in task["needs"]:                                           # black-box task: wait for the session note
@@ -340,6 +351,7 @@ class Client:
         self.st["outbox"][tid] = result
         self.st["done"][tid] = {"at": now(), "outcome": result["outcome"], "task_expires_at": task["expires_at"]}
         self.save()
+        self.log("task done", tid, "outcome", result["outcome"], "(signed result goes to the broker)")
 
     async def flush_outbox(self):
         for tid, result in list(self.st["outbox"].items()):               # every try is a NEW signed envelope
