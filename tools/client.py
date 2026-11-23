@@ -75,6 +75,9 @@ class Client:
         self.seq = SeqStore(self.p("seq.json"))
         self.left, self.auth_errors, self.proc, self.cancelled = False, 0, None, set()
         self.info = {"cid": self.cid, "connected": False, "registered": False, "announces": 0, "refused": ""}
+        # The status file says "not connected, not registered" from the first moment of this run, before the broker
+        # is asked: a reader never sees what an earlier run (ended by kill -9) left behind as if it were now.
+        self.save()
 
     def p(self, *n):
         return os.path.join(self.dir, *n)
@@ -86,7 +89,8 @@ class Client:
     def save(self):
         write_json(self.p("state.json"), self.st)
         write_json(self.p("status.json"), dict(self.info, running=self.st["running"], queue=self.st["queue"],
-                                               done=sorted(self.st["done"]), outbox=sorted(self.st["outbox"])))
+                                               done=sorted(self.st["done"]), outbox=sorted(self.st["outbox"]),
+                                               pid=os.getpid(), written=int(time.time())))
 
     def sealed(self, kind, data, task_id="", expires_at=None):
         return canon(seal(self.key, kind, data, self.seq, task_id=task_id, expires_at=expires_at))
@@ -159,7 +163,9 @@ class Client:
             was = self.info.get("registered")
             res = loads((await self.nc.request(S.up(self.cid, "announce"), self.sealed("announce", d), timeout=5)).data)
             self.info["registered"] = bool(res.get("ok"))
-            if self.info["registered"] != was:
+            # logged when the answer changes AND for the first answer of a run (a client that starts unregistered
+            # and is refused would otherwise say nothing about why)
+            if self.info["registered"] != was or not self.info["announces"] or res.get("code", "") != self.info.get("announce_code", ""):
                 self.log("announce answered by the broker: registered" if res.get("ok") else
                          "announce answered by the broker: NOT registered, code %s" % res.get("code", ""))
             self.info["announces"] += 1

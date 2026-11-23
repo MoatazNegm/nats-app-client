@@ -10,8 +10,8 @@ registered() { grep -q '"registered": true' "$QNX_STATE_DIR/status.json" 2>/dev/
 runs_already() {
   if ! same_ns "$pidf"; then bad "the client $NS_GONE"
   elif ! registered; then
-    bad "the client runs already but is NOT registered with the broker (it keeps the key file and the authority it was started with): ./run.sh stop, then ./run.sh start; ./check.sh says more"
-    echo "NOTE: if the broker is only stopped for now (its ./run.sh stop, the hard stop): leave this client running, it connects and registers again by itself after the broker's ./run.sh start; a stop and start here would end with FAIL (broker not running / cannot connect) until then"
+    bad "the client runs already but is NOT registered with the broker (it keeps the key file and the authority it was started with): ./app.sh restart; ./app.sh check says more"
+    echo "NOTE: if the broker is only stopped for now (its ./app.sh stop, the hard stop): leave this client running, it connects and registers again by itself after the broker's ./app.sh start; a stop and start here would end with FAIL (broker not running / cannot connect) until then"
   else ok "the client runs already$1"; fi
 }
 case "$1" in
@@ -36,9 +36,9 @@ case "$1" in
       echo "NOTE: another start of this install came first: this command started nothing (one install, one client); the verdict is about the client that runs"
       runs_already " (pid $(pid_of "$pidf"))"
     elif [ -z "$mine" ] && h="$(holder_of "$pidf")"; then
-      bad "a client of this install runs already WITHOUT a pid file (pid ${h%% *} holds the lock $QNX_STATE_DIR/client.lock): it is still starting or its pid file was removed; nothing was started twice. ./run.sh status; to start afresh: ./run.sh stop, then ./run.sh start"
+      bad "a client of this install runs already WITHOUT a pid file (pid ${h%% *} holds the lock $QNX_STATE_DIR/client.lock): it is still starting or its pid file was removed; nothing was started twice. ./run.sh status; to start afresh: ./app.sh restart"
     elif alive "$pidf" && registered; then ok "the client runs, is connected and registered (pid $(pid_of "$pidf"))"
-    else bad "the client did not get registered: $(tail -1 "$QNX_STATE_DIR/client.out" 2>/dev/null) (run ./check.sh)"; fi
+    else bad "the client did not get registered: $(tail -1 "$QNX_STATE_DIR/client.out" 2>/dev/null) (run ./app.sh check)"; fi
     finish start ;;
   stop)
     stop_pid "$pidf" 80        # TERM only to the client of THIS install (a pid file left behind is just removed);
@@ -50,8 +50,8 @@ case "$1" in
     h="$(holder_of "$pidf")"; h="${h%% *}"
     if alive "$pidf"; then
       echo "client: running, pid $(pid_of "$pidf")"
-      if [ -n "$h" ] && [ "$h" != "?" ] && [ "$h" != "$(pid_of "$pidf")" ]; then echo "NOTE: ANOTHER process of this install holds the lock $QNX_STATE_DIR/client.lock (pid $h): two run. ./run.sh stop ends both, then ./run.sh start"; fi
-    elif [ -n "$h" ]; then echo "client: running WITHOUT a pid file, pid $h (it holds the lock $QNX_STATE_DIR/client.lock: still starting, or its pid file was removed); ./run.sh stop ends it"
+      if [ -n "$h" ] && [ "$h" != "?" ] && [ "$h" != "$(pid_of "$pidf")" ]; then echo "NOTE: ANOTHER process of this install holds the lock $QNX_STATE_DIR/client.lock (pid $h): two run. ./app.sh stop ends both, then ./app.sh start"; fi
+    elif [ -n "$h" ]; then echo "client: running WITHOUT a pid file, pid $h (it holds the lock $QNX_STATE_DIR/client.lock: still starting, or its pid file was removed); ./app.sh stop ends it"
     else echo "client: stopped"; fi ;;
   queue) "$PY" tools/client.py queue --state-dir "$QNX_STATE_DIR" ;;
   *) echo "usage: ./run.sh start|stop|status|queue"; exit 2 ;;

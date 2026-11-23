@@ -36,6 +36,11 @@ cp config.env.example config.env     # fill QNX_HOME, QNX_KEY_FILE (from the use
 ./app.sh start && ./app.sh check     # RESULT: PASS (start) / RESULT: PASS (check)
 ```
 
+The key file comes from the user of the master node; the client makes none. The broker lets the client in only
+after the master listed its public key (`./app.sh whoami` prints it): at the master `./app.sh keylist add U...`,
+then `./app.sh keylist send`. For a lab client the master makes a throwaway key file with `./app.sh clientkey NAME`
+(master README, quick start B). Until the key is listed `setup` and `start` say that the key is refused.
+
 ## Commands (`./app.sh ...`)
 
 | Command | Does |
@@ -53,6 +58,26 @@ announces), `seq.json` (sequence numbers never go back), `tasks/<id>/` (task.jso
 `receipts/`, `client.log` (connect, announce answer, task taken / started / done, reconnect), `app.log`.
 A task cut off by a restart runs again first; a finished task is never run twice.
 
+`status.json` is what the RUNNING client wrote last (`pid`, `written` = the clock of that write). Every run writes
+`connected: false, registered: false` first, before it asks the broker. After a `kill -9` / `docker kill` nobody
+corrects the file: `./app.sh status` and `./app.sh check` therefore test the pid first, and who is registered is
+read from the BROKER's register (`docker exec nats-broker ./app.sh show register`; `../lab-status.sh` and
+`../lab-up.sh` do that), never from this file alone.
+
+## What the client refuses (sheets C6, B9, M7, S1)
+
+- A task or a note that does not carry the MASTER's signature (the master's public key is in the key file): the
+  answer is `refused` with a code, nothing is queued, `client.log` says `task refused <code>` / `refused notice <code>`.
+  The broker cannot make up a task; a task changed on the way is refused too.
+- A broker whose certificate is not from the authority in the key file (`ca_pem`): no connection.
+- Terms: with `QNX_TERMS_FILE` the client announces the sha256 of that text; the broker registers it only when the
+  master's key list carries the same hash (else `NOT registered, code terms_mismatch` in `client.log`).
+- One connection per key: a second connection with the same key file closes the older one (the client connects
+  again by itself; never run two clients with one key file).
+- A black-box task (`needs` holds `k1`; the client announces `k1` in `QNX_CAPS`): the client waits up to
+  `QNX_SESSION_WAIT` seconds for the master's session note, then its runner reaches the session instance through
+  the broker at `$QNX_BRIDGE_URL`; without a session the result is `blocked` with the finding `no_session`.
+
 ## Runner
 
 `QNX_RUNNER` = your program, called as `CMD <task_dir>`; it writes `<task_dir>/result.json` with coded fields only.
@@ -61,4 +86,4 @@ Empty = the sample runner. LAB ONLY: `tools/lab_runner.py` reads `QNX_STATE_DIR/
 
 ## Tests
 
-Self-test: `./app.sh selftest`. Sheets (features C1-C5): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
+Self-test: `./app.sh selftest`. Sheets (features C1-C6; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.

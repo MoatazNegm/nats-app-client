@@ -39,7 +39,7 @@ def main():
         point(True, "the client runs")
         if a.ns_gone:
             point(False, "the running client sits in the lab broker's present network namespace",
-                  "the lab namespace was made anew after this client started; it is cut off for good: ./run.sh stop, then ./run.sh start")
+                  "the lab namespace was made anew after this client started; it is cut off for good: ./app.sh restart")
         hint = "is the broker running? see client.log"
         if not st.get("connected") and key:
             # The running client is cut off. Does a NEW connection with the same key file get through? Then the
@@ -48,9 +48,9 @@ def main():
             try:
                 asyncio.run(reach())
                 hint = ("a new connection with this key file gets through, the running client does not: it keeps the key "
-                        "file, the authority and (lab) the network namespace it was started with: ./run.sh stop, then ./run.sh start")
+                        "file, the authority and (lab) the network namespace it was started with: ./app.sh restart")
             except Exception as e:
-                hint = "a new connection fails too (%s): is the broker running (its ./check.sh)? see client.log" % (
+                hint = "a new connection fails too (%s): is the broker running (its ./app.sh check)? see client.log" % (
                     str(e)[:60] or type(e).__name__)
         point(st.get("connected"), "connected to the broker", hint)
         point(st.get("registered"), "registered by its announce (%d announces so far)" % st.get("announces", 0),
@@ -60,9 +60,9 @@ def main():
             st.get("running") or "-", len(st.get("queue", [])), len(st.get("done", [])), len(st.get("outbox", []))))
     else:
         held, hp, _ = lock_holder(os.path.join(a.state_dir, "client.pid"))   # one install, one client: the lock says more
-        point(False, "the client runs", "./run.sh start" if not held else
+        point(False, "the client runs", "./app.sh start" if not held else
               "a client of this install runs WITHOUT a pid file (pid %s holds the lock client.lock: still starting, or its "
-              "pid file was removed): ./run.sh stop ends it, then ./run.sh start" % (hp or "?"))
+              "pid file was removed): ./app.sh restart ends it and starts a new one" % (hp or "?"))
         if key:
             try:
                 asyncio.run(reach())
