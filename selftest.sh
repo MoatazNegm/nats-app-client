@@ -4,6 +4,13 @@
 cd "$(dirname "$0")" && . scripts/common.sh
 need QNX_HOME
 st="$QNX_HOME/selftest-client-$$"
+# However this self-test ends (its last line, Ctrl-C, a TERM from a time limit, a closed terminal): its throwaway directory
+# is removed here. A stopped self-test ends with exit code 130 (INT), 143 (TERM) or 129 (HUP).
+cleanup() { trap '' INT TERM HUP; rm -rf "$QNX_HOME/selftest-skillmd-$$"; rm -rf "$st"; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+# Part 0: docs/SKILL.md (the skill this app is built on) still fits the skill format. Needs nothing.
+sk="$QNX_HOME/selftest-skillmd-$$/nats-role-client"; mkdir -p "$sk" && cp docs/SKILL.md "$sk/"   # the check wants the skill's own directory name
+if "$PY" scripts/skill_md_check.py "$sk"; then ok "docs/SKILL.md front matter fits the skill format"; else bad "docs/SKILL.md front matter (lines above)"; fi
 if "$PY" tools/client_selftest.py --dir "$st"; then ok "client self-test (no broker needed)"; else bad "client self-test (lines above)"; fi
 rm -rf "$st"
 finish selftest
