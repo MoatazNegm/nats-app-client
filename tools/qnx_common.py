@@ -7,7 +7,7 @@ envelope of plan 11.4 with replay protection, canonical JSON, the coded-field ch
 subject names of plan 18.7 and the TLS-pinned connection helper. No secret is ever
 printed or logged by this module.
 """
-import base64, fcntl, hashlib, json, os, re, secrets, ssl, stat, sys, time
+import base64, fcntl, fnmatch, hashlib, json, os, re, secrets, ssl, stat, sys, time
 
 _LIB = os.environ.get("QNX_PYLIB")
 if _LIB and _LIB not in sys.path:
@@ -24,14 +24,15 @@ RESULT_TTL = 7 * 86400    # a result or a status lives as long as its task and a
                           # keeps it for a master that is away (18.6 step 7). A reuse is stopped by the master's
                           # replay guard (it keeps the nonce that long) and by its "task still open" check.
 CHUNK = 256 * 1024        # raw bytes per file chunk (fits max_payload 1MB after base64)
-VOCAB = ["k1", "ui", "api", "lang.ar", "lang.en"]   # capability tags fixed by the master skill
+VOCAB = ["k1", "ui", "api", "lang.ar", "lang.en", "repo"]   # capability tags fixed by the master skill
+                                                          # (repo: can take a task with a temp git repo; needs git)
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9.]{0,31}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 CID_RE = re.compile(r"^[A-Z2-7]{12}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-KINDS_CLIENT = ("announce", "leave", "status", "result", "busy", "task_answer", "sess")
+KINDS_CLIENT = ("announce", "leave", "status", "result", "busy", "offer_answer", "task_answer", "sess")
 KINDS_MASTER = ("keys", "task", "file", "withdraw", "pause", "notice", "ack")
 
 
@@ -428,6 +429,8 @@ def check_coded(o, depth=0):
     if isinstance(o, str):
         if not CODE_RE.match(o):
             raise Refused("not_coded", "free text is not allowed")
+        if denied_text(o.encode()):                         # a short code shaped like a key or a token
+            raise Refused("not_coded", "looks like a secret")
         return
     if isinstance(o, list):
         if len(o) > 500:
@@ -439,28 +442,62 @@ def check_coded(o, depth=0):
         for k, v in o.items():
             if not isinstance(k, str) or not CODE_RE.match(k):
                 raise Refused("not_coded", "key")
+            if denied_text(k.encode()):                     # a key shaped like a key or a token
+                raise Refused("not_coded", "looks like a secret")
             check_coded(v, depth + 1)
         return
     raise Refused("not_coded", type(o).__name__)
 
-OUTCOMES = ("pass", "fail", "blocked", "error")
+ANSWER_ONE = ("content-type", "location")    # headers of an application's answer passed back once each
+SET_COOKIE_MAX, ANSWER_VALUE_MAX = 20, 4096
+
+def answer_value_ok(v):
+    """A header value of an answer that may be written into an HTTP answer: text of 1..ANSWER_VALUE_MAX printable
+    ASCII characters, space and tab allowed, no CR, LF, NUL or other control character, nothing outside ASCII."""
+    return isinstance(v, str) and 0 < len(v) <= ANSWER_VALUE_MAX and all(c == "\t" or 0x20 <= ord(c) <= 0x7e for c in v)
+
+def answer_headers(h):
+    """The headers of an application's answer that a session passes back to the client, from a mapping
+    {name: value or list of values} (names in any case): content-type and location, one value each, and set-cookie,
+    a LIST of every value in order, at most SET_COOKIE_MAX. A value that fails answer_value_ok is dropped (never
+    an error); any other header name is dropped. Used by the session instance (master) and by the client's bridge."""
+    low = {}
+    for k, v in (h.items() if isinstance(h, dict) else ()):
+        if isinstance(k, str):
+            low.setdefault(k.lower(), []).extend(v if isinstance(v, list) else [v])
+    out = {}
+    for k in ANSWER_ONE:
+        vals = [v for v in low.get(k, []) if answer_value_ok(v)]
+        if vals:
+            out[k] = vals[0]
+    cookies = [v for v in low.get("set-cookie", []) if answer_value_ok(v)][:SET_COOKIE_MAX]
+    if cookies:
+        out["set-cookie"] = cookies
+    return out
+
+OUTCOMES =("pass", "fail", "blocked", "error")
 
 def result_hash(outcome, steps, findings):
     return sha256hex(canon({"outcome": outcome, "steps": steps, "findings": findings}))
 
-def make_result(task_id, task_hash, outcome, steps=None, findings=None):
+def make_result(task_id, task_hash, outcome, steps=None, findings=None, repo=None):
     steps, findings = steps or [], findings or []
     r = {"task_id": task_id, "task_hash": task_hash, "outcome": outcome, "steps": steps,
          "findings": findings, "result_hash": result_hash(outcome, steps, findings)}
+    if repo:                        # the NAME of the client's temp repo with its work (a task with code), never the work
+        r["repo"] = repo
     check_result(r)
     return r
 
 def check_result(r):
-    """Result {task_id, task_hash, outcome, steps[{n,r}], findings[{code,step,sev}], result_hash}."""
-    if not isinstance(r, dict) or set(r) != {"task_id", "task_hash", "outcome", "steps", "findings",
-                                             "result_hash"}:
+    """Result {task_id, task_hash, outcome, steps[{n,r}], findings[{code,step,sev}], result_hash}
+    and, for a task with code only, repo {url, ref, head} (check_result_repo)."""
+    if not isinstance(r, dict) or set(r) - {"repo"} != {"task_id", "task_hash", "outcome", "steps", "findings",
+                                                        "result_hash"}:
         raise Refused("bad_result", "fields")
-    check_coded(r)
+    check_coded({k: v for k, v in r.items() if k != "repo"})
+    if "repo" in r:
+        check_result_repo(r["repo"])
     if r["outcome"] not in OUTCOMES or not ID_RE.match(str(r["task_id"])) or \
             not HEX64_RE.match(str(r["task_hash"])):
         raise Refused("bad_result", "outcome, task_id or task_hash")
@@ -478,16 +515,23 @@ def check_result(r):
 
 
 # ---------- tasks ----------
-def task_hash(name, description, needs, files, image_sha256=""):
-    return sha256hex(canon({"name": name, "description": description, "needs": sorted(needs),
-                            "files": sorted([[f["name"], f["sha256"], f["bytes"]] for f in files]),
-                            "image": image_sha256}))
+def task_hash(name, description, needs, files, image_sha256="", repo=None):
+    d = {"name": name, "description": description, "needs": sorted(needs),
+         "files": sorted([[f["name"], f["sha256"], f["bytes"]] for f in files]), "image": image_sha256}
+    if repo:                        # a task with code: its temp repo (name, branch, commit) is part of what the task is
+        d["repo"] = [repo["url"], repo["ref"], repo["base"]]
+    return sha256hex(canon(d))
 
 def check_task(d):
-    """Task {task_id, task_hash, name, description, needs[], files[{name,sha256,bytes}], expires_at}."""
-    if not isinstance(d, dict) or set(d) != {"task_id", "task_hash", "name", "description", "needs",
-                                             "files", "expires_at"}:
+    """Task {task_id, task_hash, name, description, needs[], files[{name,sha256,bytes}], expires_at}
+    and, for a task with code only, repo {url, ref, base, bytes} (check_repo_ref)."""
+    if not isinstance(d, dict) or set(d) - {"repo"} != {"task_id", "task_hash", "name", "description", "needs",
+                                                        "files", "expires_at"}:
         raise Refused("bad_task", "fields")
+    if "repo" in d:
+        check_repo_ref(d["repo"])
+        if "repo" not in (d["needs"] if isinstance(d["needs"], list) else []):
+            raise Refused("bad_task", "a task with a temp repo needs the tag repo")
     if not ID_RE.match(str(d["task_id"])) or not HEX64_RE.match(str(d["task_hash"])) or \
             not isinstance(d["name"], str) or not NAME_RE.match(d["name"]) or \
             not isinstance(d["description"], str) or len(d["description"]) > 2000 or \
@@ -545,6 +589,266 @@ def check_files(root, task):
             b = fh.read()
         if len(b) != f["bytes"] or sha256hex(b) != f["sha256"]:
             raise Refused("bad_file_hash", f["name"])
+
+
+# ---------- the temporary git repo of a task with code ----------
+# Through the broker go SMALL messages only: the task text (manifest) and the NAME of a temporary git
+# repository, never code, never a bundle, never a key. The master makes a temp git repo of a rough slice and
+# puts its name into the signed task: repo {url, ref, base, bytes}. The granted client clones it, works, makes
+# ITS OWN temp repo with the result and names it in the signed result: repo {url, ref, head}. The master
+# fetches that and reviews the difference. Nothing is sealed or encrypted: both temp repos are PUBLIC (anyone
+# who has the name can read them), so the master scans a slice for secrets (deny list by name and by content)
+# BEFORE it publishes it, and the client scans the runner's change the same way BEFORE it publishes its result
+# repo (DENY, scan_change below). Each side makes its repo with its OWN git host credential, which stays on
+# its node (a mode-600 FILE whose path its publish command is told; never printed, never in a message, never
+# given to a runner). In the lab a
+# local bare repository stands in for the git host. A repo name is a git URL of a plain kind only: an
+# absolute path, file://, git://, https:// or ssh://. Never a transport that runs a command (ext::, fd::),
+# never a password or token in the URL, never an option (a leading '-').
+REPO_MAX = 512 * 1024 * 1024        # sanity bound of the size a task may name for its slice (bytes)
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_URL_RE = re.compile(r"^(?:/|file:///|git://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/|"
+                         r"https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/|"
+                         r"ssh://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)[A-Za-z0-9._~+/-]+$")
+REPO_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+GIT_PROTOCOLS = "file:git:https:ssh"
+
+def check_repo_url(u):
+    """A git URL of a plain kind (see above), at most 300 characters, no '..' and no '//' in its path."""
+    if not isinstance(u, str) or len(u) > 300 or not REPO_URL_RE.match(u) or ".." in u or \
+            "//" in u.split("://", 1)[-1] or "/-" in u:
+        raise Refused("bad_repo_url", "a repo name is an absolute path or a file://, git://, https:// or ssh:// URL")
+    return u
+
+def _ref_ok(r):
+    return isinstance(r, str) and bool(REPO_REF_RE.match(r)) and ".." not in r and not r.endswith(("/", ".lock", "."))
+
+def check_repo_ref(b):
+    """Task: repo {url, ref, base, bytes}: where the temp repo of the slice is, its branch, the commit the work
+    starts from (the client checks out exactly this commit) and the size of the slice (information)."""
+    if not isinstance(b, dict) or set(b) != {"url", "ref", "base", "bytes"} or not _ref_ok(b["ref"]) or \
+            not HEX40_RE.match(str(b["base"])) or not isinstance(b["bytes"], int) or isinstance(b["bytes"], bool) or \
+            not 0 < b["bytes"] <= REPO_MAX:
+        raise Refused("bad_repo_ref")
+    check_repo_url(b["url"])
+    return b
+
+def check_result_repo(p):
+    """Result: repo {url, ref, head}: the client's own temp repo with its work, the branch and its commit."""
+    if not isinstance(p, dict) or set(p) != {"url", "ref", "head"} or not _ref_ok(p["ref"]) or \
+            not HEX40_RE.match(str(p["head"])):
+        raise Refused("bad_result_repo")
+    check_repo_url(p["url"])
+    return p
+
+def url_host(u):
+    """The host of a git://, https:// or ssh:// URL or prefix, lower case; '' for a path or a bare 'https://'."""
+    m = re.match(r"^(?:git|https|ssh)://(?:[^@/]*@)?([^:/@]+)", u or "")
+    return m.group(1).lower().rstrip(".") if m else ""
+
+def inner_host(host):
+    """True for a host that is WRITTEN as an address inside: `localhost` (and *.localhost), a loopback, private,
+    link-local, shared, reserved, multicast or unspecified IPv4 address in any spelling git and curl take
+    (127.0.0.1, 127.1, 2130706433, 0x7f.0.0.1, 0177.0.0.1), and a name that ends in a number (no DNS name does).
+    A DNS name is NOT resolved here: a name that points inside is not seen (narrow the allow list to your git
+    host for that)."""
+    import ipaddress, socket
+    h = (host or "").lower().rstrip(".")
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".localhost") or h in ("localhost.localdomain", "ip6-localhost", "ip6-loopback"):
+        return True
+    try:
+        ip = ipaddress.IPv4Address(socket.inet_aton(h))
+    except (OSError, ValueError):
+        return bool(re.match(r"^(?:0x[0-9a-f]*|[0-9]+)$", h.rsplit(".", 1)[-1]))
+    return not ip.is_global or ip.is_multicast
+
+def url_allowed(url, prefixes, inner_named=False):
+    """True when the URL begins with one of the allowed prefixes (a prefix ends at a '/' of the URL).
+    inner_named=True (the master's fetch of a client's result repo): a URL whose host is written as an address
+    inside (see inner_host) passes only by a prefix that names exactly this host (`https://10.0.0.5/`), never
+    by a bare scheme prefix (`https://`)."""
+    inner = inner_named and inner_host(url_host(url))
+    for pre in prefixes or ():
+        pre = pre.strip()
+        if pre and (url == pre or url.startswith(pre.rstrip("/") + "/")):
+            if inner and not url_host(pre):
+                continue
+            return True
+    return False
+
+def allow_list(text):
+    return [x.strip() for x in (text or "").split(",") if x.strip()]
+
+REPO_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{7,99}$")
+
+def git_run(cwd, *args, check=True, name="qnx", timeout=600):
+    """One git command for a temp repo (see git_env). Returns the finished process; a failure is a refusal
+    `git_failed` with the last words of git."""
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
+                            "-c", "protocol.fd.allow=never", "-c", NO_REDIRECT] + list(args), cwd=cwd, env=git_env(name),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=timeout)
+    except FileNotFoundError:
+        raise Refused("git_failed", "git is not installed on this node")
+    except subprocess.TimeoutExpired:
+        raise Refused("git_failed", "git %s did not end within %d s" % (args[0], timeout))
+    if check and r.returncode != 0:
+        raise Refused("git_failed", "git %s: %s" % (args[0], r.stderr.decode(errors="replace").strip()[-200:]))
+    return r
+
+def publish_repo(work, name, branch, root, url_base="", cmd=""):
+    """Put HEAD of the work repository `work` as the branch `branch` into a NEW temp repo `name` and return the
+    URL it is cloned from. The repo is PUBLIC: the caller has decided that its content may be read by anyone.
+    Without a publish command (the lab stand-in for a git host): a local bare repository ROOT/NAME.git, URL
+    URL_BASE/NAME.git (URL_BASE: default ROOT; for a `git daemon` that serves ROOT: git://host/).
+    With a publish command (the node's OWN script for its git host): it is run as `CMD NAME BARE_REPO_PATH`
+    after the local bare repository was made; it creates the public repo on the host with the node's own
+    credential (a mode-600 FILE whose path the script is told; never the secret itself in a variable), pushes the branch and prints
+    the clone URL as its LAST line. Its output is never shown or logged here (it is not ours to print); a URL
+    that holds a password or a token is refused."""
+    import shlex, shutil, subprocess
+    if not REPO_NAME_RE.match(name or "") or not _ref_ok(branch):
+        raise Refused("bad_repo_name")
+    bare = os.path.join(os.path.abspath(root), name + ".git")
+    if os.path.exists(bare):
+        raise Refused("publish_failed", "a temp repo of this name is there already")
+    os.makedirs(os.path.dirname(bare), exist_ok=True)
+    try:
+        git_run(None, "init", "-q", "--bare", bare)
+        git_run(work, "push", "-q", bare, "HEAD:refs/heads/" + branch)
+        git_run(bare, "symbolic-ref", "HEAD", "refs/heads/" + branch)
+        open(os.path.join(bare, "git-daemon-export-ok"), "w").close()
+        if cmd:
+            try:
+                r = subprocess.run(shlex.split(cmd) + [name, bare], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   stdin=subprocess.DEVNULL, timeout=900)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                raise Refused("publish_failed", "the publish command could not be run to its end (%s)" % type(e).__name__)
+            if r.returncode != 0:
+                raise Refused("publish_failed", "the publish command ended with exit code %d (see its own log)" % r.returncode)
+            lines = [x.strip() for x in r.stdout.decode(errors="replace").splitlines() if x.strip()]
+            url = lines[-1] if lines else ""
+            try:
+                check_repo_url(url)
+            except Refused:
+                raise Refused("publish_failed", "the publish command did not print a plain git URL as its last line "
+                                                "(a URL with a password or a token in it is refused; the line is not shown)")
+        else:
+            url = check_repo_url((url_base or os.path.abspath(root)).rstrip("/") + "/" + name + ".git")
+    except BaseException:
+        shutil.rmtree(bare, ignore_errors=True)
+        raise
+    return url, bare
+
+SSH_BATCH = "ssh -o BatchMode=yes"      # ssh for git never asks (no password, no passphrase, no host key question)
+NO_REDIRECT = "http.followRedirects=false"   # git option: a git host's answer never sends a fetch on to another address
+
+def git_env(name="qnx"):
+    """git for a temp repo: without the node's git configuration (no hooks path, no helpers, no aliases), no
+    prompt (git's own and ssh's: BatchMode), plain transports only, a fixed author."""
+    return dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+                GIT_SSH_COMMAND=SSH_BATCH, GIT_ASKPASS="", SSH_ASKPASS="",
+                GIT_ALLOW_PROTOCOL=GIT_PROTOCOLS, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=name + "@qnx.invalid",
+                GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=name + "@qnx.invalid")
+
+
+# ---------- what never goes into a PUBLIC temp repo (the same rules on the master and on the client) ----------
+# The master applies them to a slice BEFORE it publishes it and to a returned change at its review; the client
+# applies them to the runner's change BEFORE it publishes its result repo. A net, not a proof.
+# by NAME (the file name or the path inside the tree, case does not matter):
+DENY = (".env", ".env.*", "*.env", "*.key", "*.pem", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.seed", "*.nk",
+        "*.creds", "*.ppk", "*.kdbx", "*.gpg", "*.asc", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+        ".git-credentials", ".gitconfig", ".netrc", ".npmrc", ".pypirc", ".htpasswd", ".pgpass", ".my.cnf",
+        ".dockercfg", "*credential*", "*secret*", "*token*", "*password*", "*passwd*", "pw.sh", "AI_*",
+        "*.sqlite", "*.sqlite3", "*.db", ".gitmodules", ".ssh/*", ".aws/*", ".gnupg/*", ".docker/config.json",
+        "*service-account*.json", "*serviceaccount*.json")
+# and by CONTENT (a text that looks like a key or a token):
+DENY_TEXT = [re.compile(x) for x in (
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY", rb"\bS[UAOCNX][A-Z2-7]{54,56}\b", rb"\bgh[pousr]_[A-Za-z0-9]{30,}",
+    rb"\bgithub_pat_[A-Za-z0-9_]{30,}", rb"\bsk-[A-Za-z0-9_-]{24,}", rb"\bAKIA[0-9A-Z]{16}\b",
+    rb"\bxox[baprs]-[A-Za-z0-9-]{10,}", rb"\beyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.",
+    rb"\bAIza[0-9A-Za-z_-]{35}\b", rb"\bglpat-[A-Za-z0-9_-]{20,}")]
+
+def deny_rules_of(lines=()):
+    """The built-in names plus the node's own lines: one pattern a line, '#' comment; a line '!PATH' lets exactly
+    that path of a tree through a NAME rule (never through a content rule). Returns (patterns, allowed paths)."""
+    pats, allow = [p.lower() for p in DENY], set()
+    for ln in lines or ():
+        ln = str(ln).strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith("!"):
+            allow.add(ln[1:].strip().strip("/"))
+        else:
+            pats.append(ln.lower())
+    return pats, allow
+
+def deny_file_lines(path):
+    """The lines of a node's own deny file (slice-deny.txt of a master, result-deny.txt of a client); none when
+    the file is not there."""
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+def denied_name(rel, rules):
+    pats, allow = rules
+    if rel in allow:
+        return ""
+    low = rel.lower()
+    parts = low.split("/")
+    for p in pats:
+        if any(fnmatch.fnmatchcase(x, p) for x in parts) or fnmatch.fnmatchcase(low, p) or \
+                ("/" in p and fnmatch.fnmatchcase(low, "*/" + p)):
+            return p
+    return ""
+
+def denied_text(data):
+    for i, rx in enumerate(DENY_TEXT):
+        if rx.search(data):
+            return "content rule %d" % (i + 1)
+    return ""
+
+def scan_change(repo, base, head, rules, name="qnx"):
+    """Every path that differs between the commits `base` and `head` of the repository `repo`, as it is in
+    `head` (the committed bytes, not the work tree): a link, a git link (submodule), a path of the deny list,
+    a text that looks like a key or a token. Returns the hits as a list of (path, why); an empty list = nothing
+    found. A deleted path is not looked at (nothing of it is published). No content is ever returned."""
+    import subprocess
+    raw = git_run(repo, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, head, name=name).stdout.split(b"\0")
+    hits, blobs = [], []
+    for i in range(0, len(raw) - 1, 2):
+        f = raw[i].lstrip(b":").split(b" ")
+        rel = raw[i + 1].decode(errors="replace")
+        if len(f) < 5 or f[1] == b"000000":
+            continue
+        why = "a link" if f[1] == b"120000" else "a git link (submodule)" if f[1] == b"160000" else denied_name(rel, rules)
+        if why:
+            hits.append((rel, why))
+        else:
+            blobs.append((rel, f[3]))
+    if blobs:
+        p = subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, env=git_env(name), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            for rel, sha in blobs:
+                p.stdin.write(sha + b"\n")
+                p.stdin.flush()
+                head_line = p.stdout.readline().split()
+                if len(head_line) != 3 or head_line[1] != b"blob":
+                    raise Refused("git_failed", "the content of a changed path could not be read for the scan")
+                data = p.stdout.read(int(head_line[2]) + 1)[:-1]
+                why = denied_text(data)
+                if why:
+                    hits.append((rel, why))
+        finally:
+            p.kill()
+            p.wait()
+    return sorted(hits)
 
 
 # ---------- subjects (plan 18.7) ----------

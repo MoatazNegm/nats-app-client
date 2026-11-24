@@ -1,21 +1,41 @@
 #!/usr/bin/env python3
 """client: the client (contributor node) role of the QNX NATS architecture (plan 18.3-18.7).
 
-run           connect with the key file from the user, announce, answer the busy question, take tasks,
-              keep the own queue on disk, run one task at a time, send signed results
+run           connect with the key file from the user, announce, answer the broker's offers (ready when idle),
+              take tasks, keep the own queue on disk, run one task at a time, send signed results; for a
+              task with code: clone the temp git repo the signed task names, let the runner work in
+              it, scan the runner's change for secrets (deny list by name and by content, links), and only
+              then put the work into this client's OWN temp repo (public) and name that repo in the result
 check         only prove the connection: key file, pinned authority, key accepted by the broker
 queue         show the own queue and what is in progress
 release-hash  print the sha256 of this client program's release (the user puts it into key files)
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
-import argparse, asyncio, glob, hashlib, json, os, shlex, shutil, signal, sys, time, traceback
+import argparse, asyncio, glob, hashlib, json, os, re, secrets, shlex, shutil, signal, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_line, canon, check_chunk, check_files,
                         check_tags, check_task, connect, die, loads, make_result, now, open_env, read_json,
                         read_secret_file, request_json, result_expiry, seal, sha256hex, store_chunk, valid_pub, write_json,
-                        b64e, b64d, single_instance, write_pid, HEX64_RE)
+                        answer_headers, b64e, b64d, single_instance, write_pid, HEX64_RE, CODE_RE,
+                        allow_list, git_env, publish_repo, url_allowed,
+                        deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT)
 
 CLIENT_VERSION = "qnxc-1.0"
+# The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
+# PUBLIC result repo). It gets these names when they are set, the QNX_TASK_* / QNX_SESSION_FILE / QNX_BRIDGE_URL /
+# QNX_REPO_* values of its task, and the names the operator lists himself (--runner-env, QNX_RUNNER_ENV).
+RUNNER_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
+SECRET_NAME_RE = re.compile(r"(?i)token|secret|passw|credential|private|api_?key|_key$|^key|auth|seed|cookie")
+
+def runner_env_names(text):
+    """The operator's own list of environment names for the runner (comma separated); a bad name ends the start."""
+    names = [x.strip() for x in (text or "").split(",") if x.strip()]
+    for n in names:
+        if not ENV_NAME_RE.match(n):
+            die("--runner-env (QNX_RUNNER_ENV) takes NAMES of environment variables, comma separated; %r is not a name "
+                "(never a NAME=VALUE pair, never a value)" % n[:40])
+    return names
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 def release_hash():
@@ -62,6 +82,17 @@ class Client:
         # exit code 5 (two would both announce, both take tasks and write the same queue).
         single_instance(self.p("client.pid"), "client", stale=[self.p("status.json")])
         self.caps = check_tags([c for c in a.caps.split(",") if c], vocab=VOCAB)
+        if "repo" in self.caps and not shutil.which("git"):
+            die("the capability 'repo' (tasks with a temp git repo) needs git on this node: install git, or "
+                "take 'repo' out of the capabilities")
+        self.repo_allow = allow_list(a.repo_allow)
+        self.runner_names = runner_env_names(a.runner_env)
+        for n in self.runner_names:
+            if SECRET_NAME_RE.search(n):
+                self.log("WARNING: --runner-env (QNX_RUNNER_ENV) hands %s to the runner and its name looks like a credential: "
+                         "whatever a runner can read can end up in a PUBLIC result repo" % n)
+        self.result_root = os.path.abspath(a.result_root or self.p("result-repos"))
+        self.offer = None                                     # the offer this client said 'ready' to, until grant or withdraw
         self.terms = ""
         if a.terms_file:
             with open(a.terms_file, "rb") as f:
@@ -86,6 +117,7 @@ class Client:
     def save(self):
         write_json(self.p("state.json"), self.st)
         write_json(self.p("status.json"), dict(self.info, running=self.st["running"], queue=self.st["queue"],
+                                               offer=(self.offer or {}).get("task_id", ""),
                                                done=sorted(self.st["done"]), outbox=sorted(self.st["outbox"])))
 
     def sealed(self, kind, data, task_id="", expires_at=None):
@@ -170,7 +202,13 @@ class Client:
     async def on_down(self, msg):
         what = msg.subject.rsplit(".", 1)[1]
         try:
-            if what == "busy":
+            if what == "offer":
+                out = self.take_offer(loads(msg.data))
+            elif what == "grant":
+                out = canon(self.take_grant(loads(msg.data)))
+            elif what == "withdraw":
+                return self.offer_withdrawn(loads(msg.data))
+            elif what == "busy":                              # (the question of a broker before the offers)
                 q = loads(msg.data).get("q", "")
                 out = self.sealed("busy", {"re": str(q)[:64], "busy": self.st["running"] is not None,
                                            "queued": len(self.st["queue"])})
@@ -195,6 +233,43 @@ class Client:
             out = canon({"ok": False, "code": "internal"})
         if msg.reply:
             await msg.respond(out)
+
+    def take_offer(self, o):
+        """The broker offers a task to every capable client at once. 'ready' = nothing runs, nothing waits in the
+        own queue and no other offer is in hand; the first ready client gets the task. A ready answer holds
+        this client for that offer until the grant, the withdraw, or the end of the offer's time."""
+        if not isinstance(o, dict):
+            raise Refused("bad_offer")
+        q, tid = str(o.get("q", ""))[:64], str(o.get("task_id", ""))[:64]
+        w = o.get("window")
+        w = min(max(float(w), 0.0), 60.0) if isinstance(w, (int, float)) and not isinstance(w, bool) else 3.0
+        busy = self.st["running"] is not None
+        other = bool(self.offer and self.offer["until"] > time.time() and self.offer["q"] != q)
+        ready = not busy and not self.st["queue"] and not other and not self.left
+        if ready:
+            self.offer = {"q": q, "task_id": tid, "until": time.time() + w + self.a.offer_hold, "granted": False}
+            self.save()
+        self.log("offer", tid, "answered", "ready" if ready else ("busy" if busy or self.st["queue"] else "not ready (another offer in hand)"))
+        return self.sealed("offer_answer", {"re": q, "task_id": tid, "ready": ready, "busy": busy,
+                                            "queued": len(self.st["queue"])})
+
+    def take_grant(self, g):
+        """The broker gives this client the task of an offer (by 'ready': it answered ready first; by
+        'round_robin': nobody was ready and it is this client's turn to queue it). The task follows."""
+        if not isinstance(g, dict):
+            raise Refused("bad_grant")
+        q, tid = str(g.get("q", ""))[:64], str(g.get("task_id", ""))[:64]
+        self.offer = {"q": q, "task_id": tid, "until": time.time() + 60.0, "granted": True}
+        self.log("grant", tid, "by", str(g.get("by", ""))[:16])
+        self.save()
+        return {"ok": True}
+
+    def offer_withdrawn(self, wd):
+        """The offer is over: another client got the task (or the task was withdrawn or held)."""
+        if isinstance(wd, dict) and self.offer and self.offer["q"] == str(wd.get("q", "")):
+            self.log("offer withdrawn", self.offer["task_id"])
+            self.offer = None
+            self.save()
 
     def take_task(self, m):
         env = m.get("task") if isinstance(m, dict) else None
@@ -223,6 +298,8 @@ class Client:
                     os.makedirs(self.p("tasks", tid, "files"))
                 write_json(self.p("tasks", tid, "task.json"), d)
                 self.st["tasks"][tid] = {"env": env}
+                if self.offer and self.offer["task_id"] == tid:             # the granted task is here
+                    self.offer = None
                 idle = self.st["running"] is None and not self.st["queue"]
                 self.st["queue"].append(tid)                                # the client's own queue, first in first out
                 state, place = ("started", 0) if idle else ("queued", len(self.st["queue"]))
@@ -297,8 +374,10 @@ class Client:
                                   task_id=tid, expires_at=result_expiry(task["expires_at"])), timeout=5)
         except Exception:
             pass
-        env = dict(os.environ, QNX_TASK_ID=tid, QNX_TASK_DIR=self.p("tasks", tid))
+        env = {k: os.environ[k] for k in RUNNER_ENV + tuple(self.runner_names) if k in os.environ}
+        env.update(QNX_TASK_ID=tid, QNX_TASK_DIR=self.p("tasks", tid))       # a minimal environment, see RUNNER_ENV
         server, res = None, None
+        bref, repo, patch, ran = task.get("repo"), None, None, False
         if "k1" in task["needs"]:                                           # black-box task: wait for the session note
             t0 = time.time()
             while tid not in self.st["sessions"] and time.time() - t0 < self.a.session_wait and tid not in self.cancelled:
@@ -314,12 +393,23 @@ class Client:
                 write_json(sf, self.st["sessions"][tid])
                 server = await asyncio.start_server(lambda r, w: self.bridge(tid, r, w), "127.0.0.1", 0)
                 env.update(QNX_SESSION_FILE=sf, QNX_BRIDGE_URL="http://127.0.0.1:%d" % server.sockets[0].getsockname()[1])
+        if res is None and bref and tid not in self.cancelled:              # a task with code: its temp git repo
+            try:
+                repo = await self.fetch_repo(tid, bref)
+                env.update(QNX_REPO_DIR=repo, QNX_REPO_BASE=bref["base"])
+            except Refused as r:
+                self.log("repo not taken", tid, r.code, r.detail[:160])
+                res = ("blocked", [], [{"code": r.code}])
+            except Exception as e:
+                self.log("repo not taken", tid, type(e).__name__, str(e)[:160])
+                res = ("blocked", [], [{"code": "repo_fetch_failed"}])
         if res is None and tid not in self.cancelled:
             rf = self.p("tasks", tid, "result.json")
             try:
                 self.proc = await asyncio.create_subprocess_exec(*(shlex.split(self.a.runner) + [self.p("tasks", tid)]), env=env)
                 rc = await asyncio.wait_for(self.proc.wait(), self.a.task_timeout)
                 r = read_json(rf) if rc == 0 else None
+                ran = rc == 0
                 res = (r["outcome"], r.get("steps", []), r.get("findings", [])) if isinstance(r, dict) and "outcome" in r \
                     else ("error", [], [{"code": "runner_failed"}])
             except asyncio.TimeoutError:
@@ -329,17 +419,126 @@ class Client:
                 res = ("error", [], [{"code": "runner_failed"}])
         if server:
             server.close()
+        if repo and ran and tid not in self.cancelled:                      # the runner's change, in this client's own repo
+            try:
+                patch = await self.publish_result(tid, bref, repo)
+            except Refused as r:
+                self.log("result repo not made", tid, r.code, r.detail[:600])
+                res = ("error", [], [{"code": r.code}])
+            except Exception as e:
+                self.log("result repo not made", tid, type(e).__name__, str(e)[:160])
+                res = ("error", [], [{"code": "result_repo_failed"}])
+        if repo:
+            shutil.rmtree(repo, ignore_errors=True)                         # the temp repo leaves with the task
         if tid in self.cancelled:                                           # withdrawn by the master: no result
             self.cancelled.discard(tid)
             self.st["done"][tid] = {"at": now(), "outcome": "withdrawn"}
             return
         try:
-            result = make_result(tid, task["task_hash"], *res)              # coded fields only, or refused here
+            result = make_result(tid, task["task_hash"], *res, repo=patch)  # coded fields only, or refused here
         except Refused:
             result = make_result(tid, task["task_hash"], "error", [], [{"code": "result_not_coded"}])
         self.st["outbox"][tid] = result
         self.st["done"][tid] = {"at": now(), "outcome": result["outcome"], "task_expires_at": task["expires_at"]}
         self.save()
+
+    # ---------- the temp git repo of a task with code ----------
+    async def git(self, cwd, *args, binary=False):
+        """git with no configuration of the node, no hooks, no prompt, plain transports only."""
+        p = await asyncio.create_subprocess_exec("git", "-c", "core.hooksPath=" + os.devnull, "-c", "protocol.ext.allow=never",
+                                                 "-c", "protocol.fd.allow=never", "-c", NO_REDIRECT, *args, cwd=cwd, env=git_env("qnx-client"),
+                                                 stdin=asyncio.subprocess.DEVNULL,
+                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(p.communicate(), 600)
+        if p.returncode != 0:
+            raise Refused("git_failed", "git %s: %s" % (args[0], err.decode(errors="replace").strip()[-160:]))
+        return out if binary else out.decode(errors="replace")
+
+    async def fetch_repo(self, tid, b):
+        """Clone the temp repo the signed task names (a public repo of the master; no key, nothing to open) as
+        tasks/<task>/repo, at exactly the commit the task names. The name must begin with one of this client's
+        allowed prefixes (--repo-allow)."""
+        if not url_allowed(b["url"], self.repo_allow):
+            raise Refused("repo_url_not_allowed", "the task's repo is not under an allowed prefix (QNX_REPO_ALLOW)")
+        td = self.p("tasks", tid)
+        repo = os.path.join(td, "repo")
+        shutil.rmtree(repo, ignore_errors=True)
+        try:
+            await self.git(td, "init", "-q", repo)
+            try:
+                await self.git(repo, "fetch", "-q", "--no-tags", b["url"], "+refs/heads/%s:refs/remotes/task/%s" % (b["ref"], b["ref"]))
+            except Refused as r:
+                raise Refused("repo_fetch_failed", r.detail)
+            try:
+                await self.git(repo, "checkout", "-q", "-b", "work", b["base"])
+                head = (await self.git(repo, "rev-parse", "HEAD")).strip()
+            except Refused as r:
+                raise Refused("repo_base_mismatch", r.detail)
+            if head != b["base"]:
+                raise Refused("repo_base_mismatch")
+        except BaseException:                                 # nothing of a repo that was not taken stays
+            shutil.rmtree(repo, ignore_errors=True)
+            raise
+        self.log("repo", tid, "cloned at", b["base"][:12])
+        return repo
+
+    async def publish_result(self, tid, b, repo):
+        """Everything the runner changed against the task's commit (committed or not, new files too) becomes ONE
+        commit on the task's commit, the branch `result` of this client's OWN new temp repo (public; made with
+        this node's own git host credential, or a local bare repository in the lab). The runner's own commits
+        and their messages do NOT travel (a file that was committed and deleted again would stay readable in the
+        history of a public repo). BEFORE anything is published every changed path is scanned (scan_change: a
+        link, the deny list by name, a text that looks like a key or a token; this node's own lines in
+        <state dir>/result-deny.txt); one hit -> nothing is published and the result carries the coded finding
+        `secret_in_result` (or `link_in_result`). Returns the repo's name {url, ref, head} for the signed
+        result, or None when nothing was changed. Only the name travels through the broker."""
+        await self.git(repo, "add", "-A")
+        st = await self.git(repo, "status", "--porcelain", "--ignored", "-z", "--untracked-files=all")
+        ignored = sorted(x[3:] for x in st.split("\0") if x.startswith("!! "))
+        if ignored:      # never silent: a file the slice's own .gitignore ignores is not part of the result
+            self.log("result", tid, "WARNING: %d path(s) ignored by a .gitignore of the slice were NOT taken into the "
+                     "result (a runner sends such a file on purpose with: git add -f FILE):" % len(ignored),
+                     ", ".join(ignored[:20]) + (" ..." if len(ignored) > 20 else ""))
+            with open(self.p("tasks", tid, "ignored-paths.txt"), "w") as f:
+                f.write("\n".join(ignored) + "\n")
+        tree = (await self.git(repo, "write-tree")).strip()                # the work as it is now: index = work tree
+        if tree == (await self.git(repo, "rev-parse", b["base"] + "^{tree}")).strip():
+            self.log("result", tid, "no repo (the runner changed nothing)")
+            return None
+        head = (await self.git(repo, "commit-tree", tree, "-p", b["base"], "-m", "qnx result " + tid)).strip()
+        await self.git(repo, "reset", "-q", "--soft", head)                # HEAD = that one commit, whatever the runner left
+        diff = await self.git(repo, "diff", "--binary", "--no-color", "--no-ext-diff", "--no-renames", b["base"], head, binary=True)
+        if len(diff) > int(self.a.patch_max_mb * 1024 * 1024):
+            raise Refused("patch_too_big", "%d bytes (limit %g MB)" % (len(diff), self.a.patch_max_mb))
+        # the scan comes BEFORE the publication: the repo is PUBLIC the moment it is made
+        rules = deny_rules_of(deny_file_lines(self.p("result-deny.txt")))
+        hits = await asyncio.get_event_loop().run_in_executor(None, lambda: scan_change(repo, b["base"], head, rules, "qnx-client"))
+        if hits:
+            with open(self.p("tasks", tid, "refused-paths.txt"), "w") as f:
+                f.write("".join("%s: %s\n" % (rel, why) for rel, why in hits))
+            only_links = all(why.startswith("a link") or why.startswith("a git link") for _rel, why in hits)
+            raise Refused("link_in_result" if only_links else "secret_in_result",
+                          "NOTHING was published: %d path(s) of the runner's change may not go into a public repo: %s" % (
+                              len(hits), "; ".join("%s (%s)" % h for h in hits[:10]) + (" ..." if len(hits) > 10 else "")))
+        with open(self.p("tasks", tid, "patch.diff"), "wb") as f:
+            f.write(diff)
+        self.old_results()
+        name = "r-" + secrets.token_hex(16)
+        url, _bare = await asyncio.get_event_loop().run_in_executor(None, lambda: publish_repo(
+            repo, name, "result", self.result_root, self.a.result_url_base, self.a.publish_cmd))
+        self.log("result repo", tid, name, "made after the scan (no path of the deny list, no text that looks like a key "
+                 "or a token, no link):", len(diff), "bytes of change, commit", head[:12])
+        return {"url": url, "ref": "result", "head": head}
+
+    def old_results(self):
+        """The local result repos are temporary: one that is older than --result-keep-days leaves."""
+        try:
+            for n in os.listdir(self.result_root):
+                p = os.path.join(self.result_root, n)
+                if re.match(r"^r-[0-9a-f]{32}\.git$", n) and time.time() - os.stat(p).st_mtime > self.a.result_keep_days * 86400:
+                    shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
 
     async def flush_outbox(self):
         for tid, result in list(self.st["outbox"].items()):               # every try is a NEW signed envelope
@@ -359,6 +558,8 @@ class Client:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
             lines = head.decode("latin1").split("\r\n")
             method, path = lines[0].split(" ")[:2]
+            if not path.startswith("/") or path.startswith("//"):     # the instance takes a path from '/' only:
+                raise Refused("bad_request")                           # refused here, nothing is sent
             hdr = dict((k.strip().lower(), v.strip()) for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l))
             n = int(hdr.get("content-length", "0"))
             if n > 512 * 1024:
@@ -371,13 +572,17 @@ class Client:
             m = await self.nc.request(S.sess(self.cid, tid), self.sealed("sess", req, task_id=tid), timeout=30)
             rep = loads(m.data)
             if rep.get("request_id") != rid or "data" not in rep:
-                raise Refused("bad_session_reply", str(rep.get("error", ""))[:60])
+                err = rep.get("error") if rep.get("request_id") == rid else None   # the instance's own refusal code
+                code = err.get("code") if isinstance(err, dict) else None
+                raise Refused(code if isinstance(code, str) and CODE_RE.fullmatch(code) else "bad_session_reply")
             d = rep["data"]
             out, status = b64d(d.get("body_b64", "")), int(d.get("status", 502))
-            extra = "".join("%s: %s\r\n" % (k, v) for k, v in d.get("headers", {}).items()
-                            if k.lower() in ("content-type", "set-cookie", "location"))
+            ah = answer_headers(d.get("headers"))                     # checked again here: no CR/LF reaches the answer
+            extra = "".join("%s: %s\r\n" % (k, ah[k]) for k in ("content-type", "location") if k in ah)
+            extra += "".join("set-cookie: %s\r\n" % v for v in ah.get("set-cookie", []))   # one line per cookie
         except Exception as e:
-            out, status, extra = canon({"error": getattr(e, "code", type(e).__name__)}), 502, "content-type: application/json\r\n"
+            code = getattr(e, "code", type(e).__name__)
+            out, status, extra = canon({"error": code}), 400 if code == "bad_request" else 502, "content-type: application/json\r\n"
         writer.write(("HTTP/1.1 %d X\r\ncontent-length: %d\r\nconnection: close\r\n%s\r\n" % (status, len(out), extra)).encode() + out)
         try:
             await writer.drain()
@@ -403,9 +608,25 @@ def main():
     ap.add_argument("--state-dir", help="the client's own directory (queue, task files, receipts)")
     ap.add_argument("--caps", default="", help="capability tags, comma separated (vocabulary: %s)" % ",".join(VOCAB))
     ap.add_argument("--runner", default="", help="the client's own program that works on a task: CMD <task_dir>")
+    ap.add_argument("--runner-env", default="", help="NAMES of environment variables the runner gets besides the minimal set "
+                                                     "(%s and the QNX_* values of its task), comma separated. The runner never "
+                                                     "gets the client's whole environment" % ", ".join(RUNNER_ENV[:4]))
     ap.add_argument("--announce-interval", type=float, default=60.0, help="seconds between announces (plan default 60)")
     ap.add_argument("--session-wait", type=float, default=300.0, help="seconds to wait for the session note of a k1 task")
     ap.add_argument("--task-timeout", type=float, default=3600.0, help="seconds a runner may take")
+    ap.add_argument("--offer-hold", type=float, default=10.0,
+                    help="seconds after an offer's time in which a 'ready' answer still holds this client for its grant")
+    ap.add_argument("--patch-max-mb", type=float, default=8.0, help="largest change (as a git diff) this client sends back for a task with code")
+    ap.add_argument("--repo-allow", default="https://,ssh://,git://",
+                    help="tasks with code: URL prefixes this client clones a task's temp repo from, comma separated "
+                         "(a local path or file:// only when it is named here: the lab)")
+    ap.add_argument("--result-root", default="", help="where this client makes its own temp repos with results "
+                                                      "(default: <state dir>/result-repos)")
+    ap.add_argument("--result-url-base", default="", help="the URL under which --result-root is read by the master "
+                                                          "(default: the path itself; a git daemon: git://HOST/)")
+    ap.add_argument("--publish-cmd", default="", help="the script that makes the PUBLIC repo on this node's git host (examples/publish-github.sh or your own): "
+                                                      "CMD NAME BARE_REPO_PATH, prints the clone URL as its last line")
+    ap.add_argument("--result-keep-days", type=float, default=7.0, help="days a local result repo is kept")
     ap.add_argument("--terms-file", help="the terms text; its sha256 is announced (acceptance, 18.3)")
     ap.add_argument("--no-release-check", action="store_true", help="lab only: skip the release sha256 check")
     a = ap.parse_args()

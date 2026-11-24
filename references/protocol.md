@@ -11,7 +11,7 @@ This file is the same in the three role skills. Plan: `qnlean-contributors-nats-
   signed key list instead of by `mint_module_credentials.sh`; there is no admin sniffer and no `>` user; TLS
   is done by the server itself, handshake first (`handshake_first: true` at the server, `tls_handshake_first`
   in every role's connection: nothing is sent or read in plain text); the server image is pinned; no
-  JetStream, no WebSocket.
+  WebSocket; no JetStream and no store of any kind (only small signed messages pass: section 9).
 - `nats-http-proxy` gives the idea of the bridge: HTTP carried as request and reply over NATS. Amended
   here: every request is a signed envelope on the client's own session subject, the answer comes back only
   into the client's own reply prefix, and the bridge listens on loopback only while a task runs. The
@@ -51,13 +51,16 @@ This file is the same in the three role skills. Plan: `qnlean-contributors-nats-
 | `qnx.b.evt.<type>` | dispatcher -> master | event record (section 6) |
 | `qnx.c.<cid>.up.announce` | client -> dispatcher (request) | envelope kind `announce`, data `Announce` |
 | `qnx.c.<cid>.up.leave` | client -> dispatcher (request) | envelope kind `leave`, data `{}` |
-| `qnx.c.<cid>.up.status` | client -> dispatcher (request) | envelope kind `status`, data `{task_id, state}` |
-| `qnx.c.<cid>.up.result` | client -> dispatcher (request) | envelope kind `result`, data `Result`; passed to the master unchanged |
-| `qnx.c.<cid>.down.busy` | dispatcher -> client (request) | `{q: <question id>}`; answer: envelope kind `busy`, data `{re, busy, queued}` |
+| `qnx.c.<cid>.up.status` | client -> dispatcher (request) | envelope kind `status`, data `{task_id, state}`: short codes only (else `not_coded`); passed to the master unchanged |
+| `qnx.c.<cid>.up.result` | client -> dispatcher (request) | envelope kind `result`, data `Result`; passed to the master unchanged, or refused and NOT passed on when its `repo` is not a plain repo name: a password, token or query in the URL (`bad_repo_url`), a bad branch or commit id (`bad_result_repo`). Every client message: plain task id and nonce (`bad_task_id`, `bad_nonce`) |
+| `qnx.c.<cid>.down.offer` | dispatcher -> every capable client at the same time (request) | `{q: <offer id>, task_id, name, needs[], repo: {bytes} or null, window}`: what the task is (for a task with code: the size of its slice), never its text, its files or the name of its temp repo; answer: envelope kind `offer_answer`, data `{re: q, task_id, ready, busy, queued}` |
+| `qnx.c.<cid>.down.grant` | dispatcher -> the ONE client that gets the task (request) | `{q, task_id, by: ready or round_robin}`; answer `{ok}`; the files and the task follow |
+| `qnx.c.<cid>.down.withdraw` | dispatcher -> the clients that did not get it (no answer) | `{q, task_id}`: this offer is over |
+| `qnx.c.<cid>.down.busy` | (a dispatcher before the offers; a client still answers it) | `{q: <question id>}`; answer: envelope kind `busy`, data `{re, busy, queued}` |
 | `qnx.c.<cid>.down.file` | dispatcher -> client (request) | `Chunk`; answer `{ok}` |
-| `qnx.c.<cid>.down.task` | dispatcher -> client (request) | `{task: <the master's envelope, unchanged>}`; answer: envelope kind `task_answer`, data `{re, task_id, state: started|queued|done|refused, place, reason}` |
+| `qnx.c.<cid>.down.task` | dispatcher -> client (request) | `{task: <the master's envelope, unchanged>}`; answer: envelope kind `task_answer`, data `{re, task_id, state: started|queued|done|refused, place, reason}` and no other field: `place` is a whole number from 0 to 100000 (the place in the client's own queue; 0 when it starts at once), `reason` is empty or ONE short code (`[A-Za-z0-9_.:-]`, at most 64 characters; with `refused` only), `task_id` is the task's id (empty only in a refusal of a task the client could not read). The dispatcher keeps `state`, `place` and `reason` (events `task.assigned`, `task.refused`), so an answer with anything else (a text or a list as `place`, a URL or a sentence as `reason`, a made-up field) is NOT taken (`bad_reply`): it counts as not given, the client is taken off the register (`unanswered_task`) and the task is dispatched again |
 | `qnx.c.<cid>.down.notice` | dispatcher -> client (request) | the master's envelope, unchanged; answer `{ok}` |
-| `qnx.c.<cid>.sess.<task_id>` | client -> its session instance (request) | envelope kind `sess`, data `{request_id, data: {method, path, headers, body_b64}}`; answer `{request_id, data: {status, headers, body_b64}}` or `{request_id, error: {code, message}}` |
+| `qnx.c.<cid>.sess.<task_id>` | client -> its session instance (request) | envelope kind `sess`, data `{request_id, data: {method, path, headers, body_b64}}`; answer `{request_id, data: {status, headers, body_b64}}` or `{request_id, error: {code, message}}`. The instance sends a request only to its configured loopback upstream (`http://127.0.0.1:PORT`): `path` begins with `/` (never `//`, no space or control character), `method` is one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, `headers` only `content-type`, `authorization`, `cookie`, `accept` (other names are dropped); anything else is answered `error {code: bad_request}` and nothing is sent upstream. A 3xx of the application is returned as it came (status and `location`), never followed. The answer's `headers` hold only `content-type` and `location` (one text each) and `set-cookie` (a LIST of every value in order, at most 20); a value that is not 1 to 4096 printable ASCII characters (space and tab allowed; no CR, LF or other control character) is dropped (`qnx_common.answer_headers`). The client's bridge refuses a request target that does not begin with `/` (`400 {error: bad_request}`, nothing sent) and gives an instance error code back in its answer (`{error: <code>}`); it checks the answer headers again with the same rule and writes one `set-cookie:` line per value |
 
 ## 4. The signed envelope (plan 11.4)
 
@@ -87,14 +90,19 @@ broker passes on against the key in its OWN list.
 
 - `KeyList {version, keys[{public_key, role: client|instance, serves}], terms_sha256}`: always the whole
   list; `version` must grow; an empty list is valid; the master's and the broker's own keys are never in it.
-- `Task {task_id, task_hash, name, description, needs[], files[{name, sha256, bytes}], expires_at}`.
-  `task_hash` = sha256 over name, description, needs, the files' hashes and the instance image hash.
+- `Task {task_id, task_hash, name, description, needs[], files[{name, sha256, bytes}], expires_at}` and, for a
+  task with code only, `repo {url, ref, base, bytes}`: the NAME of the master's temp git repo, its branch, the
+  commit the work starts from and the size of the slice (section 9; such a task must need the tag `repo`).
+  `task_hash` = sha256 over name, description, needs, the files' hashes, the instance image hash and, when
+  there is one, the repo's url, ref and base.
 - `Chunk {task_id, name, i, n, b64}`: 256 KB raw per chunk; the file is checked against the signed manifest.
 - `Announce {capabilities[], client_version, holding[], terms_sha256}`: tags only (`^[a-z0-9][a-z0-9.]{0,31}$`).
 - `Result {task_id, task_hash, outcome: pass|fail|blocked|error, steps[{n, r}], findings[{code, step, sev}],
   result_hash}`: every string is a code (`^[A-Za-z0-9_.:-]{1,64}$`); `result_hash` = sha256 over outcome,
-  steps and findings.
-- Capability vocabulary (fixed by the master skill): `k1`, `ui`, `api`, `lang.ar`, `lang.en`.
+  steps and findings. The result of a task with code may also hold `repo {url, ref, head}`: the NAME of the
+  client's OWN temp git repo with its work, the branch and its commit (never the work itself).
+- Capability vocabulary (fixed by the master skill): `k1`, `ui`, `api`, `lang.ar`, `lang.en`, `repo` (the client
+  can take a task with a temp git repo; it needs `git`).
 
 ## 6. Events for the master
 
@@ -108,24 +116,38 @@ missing (once per awaited number, again after 5 s): from the answer it learns th
 waits for below that do not exist any more and are recorded as `events.lost {epoch, from, to}` and skipped. Types: `keys.applied`, `register.announce`,
 `register.remove` (`why`: `left`, `gone`, `key_removed`, `unanswered_task`; `held`: task ids),
 `register.reset`, `task.held` (`reason`: `no_capable_client`, `no_answer`, `paused`), `task.assigned` (`cid`, `state`,
-`place`), `task.refused`, `task.expired`, `task.withdrawn`, `client.unanswered`, `client.duplicate`,
+`place`, `by`: `ready` = the client answered the offer first, `round_robin` = nobody was ready, it queues the task), `task.refused` (`cid`, `reason`: the client's refusal code), `task.expired`, `task.withdrawn` (`was`, `cid`), `client.unanswered` (`cid`, `task_id`: no answer to the task, or an answer that was not taken), `client.duplicate`,
 `client.refused_message`, `status` (client envelope), `result` (client envelope, unchanged), `refused`
 (a refused connection), `paused`.
+The master does not rely on the broker for what it keeps of a `task.*` event (two of them carry fields of a
+client's answer): `task_id` must be a plain id, `cid` a client id, `place` a whole number from 0 to 100000, `state`
+one of `started`, `queued`, `done`, and `by`, `reason`, `was` empty or one short code. A field that is anything
+else, or a made-up field, is left out of the audit copy, of `assign.json` and of the task record; the audit record
+then holds `fields_refused {code: bad_task_event, sha256}` (the SHA-256 of the body as it came). Without a plain
+task id the record is `{refused: bad_event, sha256}` and the event is not handled (`master_service.py` `task_event`).
 
 ## 7. State on disk
 
 - Broker directory: `broker.json` (fixed part), `nats-server.conf`, `accounts.conf` (written by the
   dispatcher), `state.json` (applied list, tasks, order, open events, pause flag, round robin pointer, replay
-  guard, epoch), `register.json` (snapshot for reading), `refused.jsonl`, `spool/<task_id>/`, logs, pid files.
+  guard, epoch), `register.json` (snapshot for reading), `refused.jsonl`, `spool/<task_id>/`, logs, pid files,
+  no store directory (the broker keeps no code; a task in `state.json` holds at most the NAME of a temp repo).
 - Master directory: `master.json`, `keylist.json`, `bans.json`, `seq.json`, `audit.jsonl` (+ `.head`),
   `tasks/<task_id>/{task.json, files/, assign.json, result.json, verdict.json}`, `receipts/`, `sessions/`,
   `service-state.json` (events taken, replay guard, open sessions, held statuses), `announced.json`,
-  `judge-queue.jsonl`, `paused.json`. `keylist.json` holds `keys` (the local list), `sent_keys` (the client keys
+  `judge-queue.jsonl`, `paused.json`, `slices/<slice_id>/{SLICE.json, tree/}`, `repos/<repo_id>/repo.json`
+  (the name of a published temp repo; no key), `temp-repos/<repo_id>.git` (the local bare repository: the lab
+  stand-in for the git host), `tasks/<task_id>/{patch.diff, patch-review.json, send.lock}`, the
+  optional `slice-deny.txt`. `keylist.json` holds `keys` (the local list), `sent_keys` (the client keys
   the operator last applied: the only base the session code and `stop-key` send) and `all_out` (stop-all in
   force). `task.json` and `verdict.json` are changed under a lock file (`*.lock`); `receipts/<task>-<cid>.json`
   holds the receipt envelope and `delivered`.
 - Client directory: `state.json` (queue, running, done, outbox, replay guard, sessions), `status.json`,
-  `seq.json`, `spool/`, `tasks/<task_id>/{task.json, files/, result.json, session.json}`, `receipts/`.
+  `seq.json`, `spool/`, `tasks/<task_id>/{task.json, files/, result.json, session.json}`, `receipts/`; while a
+  task with code runs also `tasks/<task_id>/repo/` (the clone of the task's temp repo, removed when the task
+  ends) and after it `tasks/<task_id>/patch.diff` (the client's own copy of its change),
+  `tasks/<task_id>/ignored-paths.txt` (only when a `.gitignore` of the slice ignored a file of the runner) and
+  `result-repos/<name>.git` (the client's own temp repos with results: the lab stand-in for its git host).
 - One install, one process: `dispatcher.lock` and `lab-ns.lock` (broker directory), `service.lock` (master
   directory) and `client.lock` (client directory) are held (an exclusive `flock` that is not waited for) by the
   dispatcher, the lab namespace holder, the master service and the client for their whole life. A second one
@@ -150,3 +172,81 @@ Other audit records of the master service: `status.rejected` (`not_assigned`: a 
 was not given to), `session.refused` (the client's key is not in the applied list, or stop-all), `session.start`,
 `session.end`, `keylist.not_sent` (a session or `stop-key` list was not sent because stop-all is in force).
 A receipt that was not delivered is sent again as a new note when its client announces.
+
+## 9. Offer / first-ready dispatch and the temp git repos of a task with code
+
+**Offer (plan 18.5).** For every task the dispatcher sends ONE offer to all capable clients at the same time
+(capable = every tag of `needs` is announced and the key is in the applied list). The offer says what the task
+is (`task_id`, `name`, `needs`, the SIZE of a slice) and never holds the task's text, its files or the name of
+its temp repo. A client answers with its own signed envelope bound to that offer: `ready` when nothing
+runs, nothing waits in its own queue and no other offer is in hand; otherwise not ready (`busy` true when a
+task runs or waits). The FIRST `ready` wins: the dispatcher sends `grant` (`by: ready`) to that client, then
+the files and the task, and `withdraw` to the others. Answers that come within the tie time (`--offer-tie`,
+`QNX_OFFER_TIE`, default 0.05 s) of the first `ready` count as coming together with it; of those the ring
+order decides, so equally idle clients take turns. With the tie time 0 nothing is re-chosen: the client
+whose `ready` the dispatcher read first gets the task. A `ready` holds its client for that offer until the grant, the withdraw or
+the end of the offer's time plus `--offer-hold` (client, default 10 s).
+
+**Fallback.** No `ready` within the offer window (`--offer-window`, `QNX_OFFER_WINDOW`, default 3 s; the wait
+ends earlier when every client has answered): the old rule. Round robin among the capable clients that
+ANSWERED the offer (ring = order of first announce, start after the pointer = the last receiver); that client
+is granted the task `by: round_robin` and puts it into its own queue on its disk. A client that did not
+answer the offer is passed over and never given a task unasked. Nobody answered: the task is held
+(`no_answer`). The rules for held tasks, no capable client, withdrawn tasks, vanished clients, re-dispatch and
+the pause (checked again after the offer; an open offer is then withdrawn) are unchanged.
+
+**Temp git repos (user order 2026-11-24).** Messages through the broker are SMALL: a task is its text (the
+manifest and `.md` / `.json` / `.txt` files: what is wanted, the steps, the needs) plus the NAME of a temporary
+git repo that holds the code slice. No code, no bundle and no key ever travels through NATS, nothing is sealed
+or encrypted, and the broker keeps no store (no JetStream).
+
+1. The master cuts a rough slice of a source tree, SCANS it for secrets (deny list by name and by content, no
+   links, no `.git` inside, size cap) and only then publishes it as a new temp git repo with one commit. The
+   repo is PUBLIC: anyone who has its name can read it, so the scan is the protection, and it comes first.
+2. The signed task holds `repo {url, ref, base, bytes}` and the tag `repo` in its needs. The offer shows only
+   `repo: {bytes}`; the granted client receives the task and with it the name.
+3. The client clones the repo (the URL must begin with one of its allowed prefixes, `QNX_REPO_ALLOW`), checks
+   out exactly the commit `base` of the signed task (another commit: `repo_base_mismatch`) as
+   `tasks/<task_id>/repo` and starts the runner there (`QNX_REPO_DIR`, `QNX_REPO_BASE`). The runner gets a
+   minimal environment (`PATH`, `HOME`, `LANG`, `TMPDIR` ..., the `QNX_*` values of its task, and the names in
+   the client's `QNX_RUNNER_ENV`), never the client's own.
+4. Everything the runner changed against `base` (committed or not, new files too) becomes ONE commit on
+   `base` (the runner's own commits do not travel). The client SCANS every changed path, as it would be
+   published, with the same rules as the master (deny list by name and by content, no links;
+   `qnx_common.scan_change`; its own lines in `<state dir>/result-deny.txt`). One hit: nothing is published,
+   the result is `error` with `secret_in_result` (or `link_in_result`). Only then the commit becomes the
+   branch `result` of the client's OWN new temp repo (public as well). The signed result names it:
+   `repo {url, ref, head}`. Nothing changed: no `repo` in the result.
+5. The master fetches that repo by its name (the URL must begin with one of the master's allowed prefixes,
+   `QNX_RESULT_ALLOW`: `https://` only by default; a host that is written as a loopback, private or
+   link-local address or `localhost` passes only by a prefix that names exactly that host), checks that the branch is the commit `head` of the signed result and that it is built
+   on `base`, takes the difference `base..head` as `patch.diff`, tries it on its own copy of the slice, reviews
+   it (deny list by name and by content, no links) and applies it to the source tree only when the whole patch
+   fits (`git apply --check` first).
+
+A repo name is a git URL of a plain kind only: an absolute path, `file:///`, `git://`, `https://` or `ssh://`.
+A transport that runs a command (`ext::`, `fd::`), a password or token in the URL, an option (a leading `-`),
+`..` and blanks are refused everywhere (`bad_repo_url`): by the master tool, by the dispatcher and by the
+client. Git hosting is transport-agnostic. Each side creates its repo with ITS OWN git host credential, which
+stays on its node: a publish command (`QNX_PUBLISH_CMD`: `CMD NAME BARE_REPO_PATH`, prints the clone URL as
+its last line; the shipped `examples/publish-github.sh` of the master and client skills, or the operator's
+own) reads it from a mode-600 FILE whose path it is told (`QNX_GIT_TOKEN_FILE`); the tools never read, print
+or send it, and a runner gets neither the token nor the file's name. In the lab a local bare repository stands in for the git host (`<master dir>/temp-repos/`,
+`<client state dir>/result-repos/`); `QNX_REPO_URL_BASE` / `QNX_RESULT_URL_BASE` name the URL under which such
+a directory is served (default: its path). git always runs without the node's git configuration and without
+hooks, and never asks: no terminal prompt, and ssh only as `ssh -o BatchMode=yes`.
+
+| Who | Sees |
+|---|---|
+| broker node (server, dispatcher, `state.json`) | the task text and the two repo NAMES; never code, never a credential |
+| the granted client | the task and the name of the master's repo; it clones the repo from the git host |
+| every other listed client | the offer: id, name, needs, the size of the slice |
+| anyone on the network who learns a repo name | the repo: it is public. This is by design; the master's scan before publishing is what keeps secrets out |
+
+Limits: the master's cap for a slice and its repo is `--max-mb` (`QNX_SLICE_MAX_MB`, default 20), a client's cap
+for the change it returns `--patch-max-mb` (`QNX_PATCH_MAX_MB`, default 8), the master takes at most
+`--patch-max-mb` (default 8) from a client. Codes a client reports in a `blocked` or `error` result of a task
+with code: `repo_url_not_allowed`, `repo_fetch_failed`, `repo_base_mismatch`, `git_failed`, `patch_too_big`,
+`publish_failed`, `result_repo_failed`, `secret_in_result`, `link_in_result` (the client's own scan before it
+publishes: nothing was published). Refusals of the master's `patch`: `result_url_not_allowed`,
+`result_fetch_failed`, `result_head_mismatch`, `result_not_on_base`, `slice_changed`, `patch_too_big`.

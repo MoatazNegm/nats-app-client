@@ -74,6 +74,39 @@ def main():
         seq = q.SeqStore(os.path.join(d, "seq.json"))
         e1, e2 = q.seal(key, "announce", {}, seq), q.seal(key, "announce", {}, seq)
         step(e1["nonce"] != e2["nonce"] and e2["seq"] > e1["seq"], "every announce is a new signed envelope (new nonce, growing sequence number)")
+        good = {"url": "git://git.example/r-0123456789abcdef.git", "ref": "main", "base": "0" * 40, "bytes": 10}
+        step(q.check_repo_ref(dict(good)) == good and
+             refused(lambda: q.check_repo_ref(dict(good, url="ext::sh -c id")), "bad_repo_url") and
+             refused(lambda: q.check_repo_ref(dict(good, url="https://u:tok@git.example/r.git")), "bad_repo_url") and
+             refused(lambda: q.check_repo_ref(dict(good, key="x")), "bad_repo_ref"),
+             "the name of a task's temp repo is a plain git URL: a transport that runs a command, a password in the URL or a key field is refused")
+        # the scan before a result repo is published (the repo is PUBLIC) and the runner's minimal environment
+        if shutil.which("git"):
+            rd = os.path.join(d, "scan")
+            os.makedirs(os.path.join(rd, "ui"))
+            open(os.path.join(rd, "ui", "a.js"), "w").write("a\n")
+            def g(*args):
+                return q.git_run(rd, *args, name="selftest").stdout.decode().strip()
+            g("init", "-q", "-b", "main"); g("add", "-A"); g("commit", "-q", "-m", "base")
+            base = g("rev-parse", "HEAD")
+            open(os.path.join(rd, "ui", "a.js"), "a").write("b\n")
+            open(os.path.join(rd, "ui", "notes.js"), "w").write("-----BEGIN PRIVATE KEY-----\n")
+            open(os.path.join(rd, ".env"), "w").write("A=1\n")
+            os.symlink("/etc/hostname", os.path.join(rd, "ui", "l.js"))
+            g("add", "-A", "-f"); g("commit", "-q", "-m", "work")
+            hits = q.scan_change(rd, base, g("rev-parse", "HEAD"), q.deny_rules_of([]))
+            step(hits == [(".env", ".env"), ("ui/l.js", "a link"), ("ui/notes.js", "content rule 1")],
+                 "the scan before a result repo is published finds a denied name, a key-like text and a link, and not the clean edit")
+        else:
+            step(True, "the scan before a result repo is published (skipped: git is not installed; needed only for the capability repo)")
+        os.environ["QNX_SELFTEST_HOSTCRED"] = "x"
+        try:
+            names = c.RUNNER_ENV + tuple(c.runner_env_names("QNX_SELFTEST_OK"))
+            step("QNX_SELFTEST_HOSTCRED" not in names and "PATH" in names and "QNX_SELFTEST_OK" in names and
+                 not any(n.startswith("QNX_") for n in c.RUNNER_ENV),
+                 "the runner gets a minimal environment (PATH, HOME ... and the names in QNX_RUNNER_ENV), never the client's own")
+        finally:
+            del os.environ["QNX_SELFTEST_HOSTCRED"]
     except Exception as e:
         step(False, "self-test stopped: %s %s" % (type(e).__name__, str(e)[:120]))
     finally:

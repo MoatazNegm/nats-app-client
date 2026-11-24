@@ -5,7 +5,7 @@ a stopped one is checked by a short connection."""
 import argparse, asyncio, os, stat, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qnx_common import Refused, S, connect, lock_holder, pid_running, read_json
-from client import load_key_file
+from client import load_key_file, runner_env_names, RUNNER_ENV, SECRET_NAME_RE
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -14,6 +14,8 @@ def main():
     ap.add_argument("--no-release-check", action="store_true")
     ap.add_argument("--ns-gone", action="store_true",
                     help="set by check.sh (lab): the running client sits in a network namespace that is not the lab broker's present one")
+    ap.add_argument("--runner-env", default="", help="QNX_RUNNER_ENV: the names the runner gets besides the minimal set")
+    ap.add_argument("--token-file", default="", help="QNX_GIT_TOKEN_FILE: the file with the git host credential, when one is used")
     a = ap.parse_args()
     res = []
     def point(ok, text, hint=""):
@@ -29,6 +31,21 @@ def main():
         point(False, "the key file is there", "set QNX_KEY_FILE to the file you got from the user")
     except Refused as r:
         point(False, "the key file is valid (%s)" % r.code, "ask the user for a new key file; for release_mismatch install the named release")
+    names = runner_env_names(a.runner_env)
+    print("INFO: the runner gets a minimal environment (%s when set, the QNX_* values of its task)%s; never the client's own"
+          % (", ".join(RUNNER_ENV[:4]) + " ...", " plus QNX_RUNNER_ENV: " + ", ".join(names) if names else ""))
+    for n in names:
+        if SECRET_NAME_RE.search(n):
+            print("WARN: QNX_RUNNER_ENV hands %s to the runner and its name looks like a credential: whatever a runner can "
+                  "read can end up in a PUBLIC result repo -> take it out of QNX_RUNNER_ENV" % n)
+    if a.token_file:
+        try:
+            st = os.lstat(a.token_file)
+            point(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) in (0o600, 0o400) and st.st_uid == os.getuid(),
+                  "the git host credential file (QNX_GIT_TOKEN_FILE) is a plain file of this user, mode 600",
+                  "chmod 600 %s (it is never printed and never given to the runner)" % a.token_file)
+        except OSError:
+            point(False, "the git host credential file (QNX_GIT_TOKEN_FILE) is there", "put the token into that file, mode 600")
     running = bool(pid_running(os.path.join(a.state_dir, "client.pid")))   # the shared identity test
     async def reach():
         nc = await connect(kf["broker_url"], key, S.inbox(key.cid), ca_pem=kf["ca_pem"], name="qnx-client-check",
