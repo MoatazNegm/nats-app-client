@@ -2,9 +2,12 @@
 
 A client connects to the broker with the key file it got from the user, pins the broker's certificate authority
 and the master's public key (both are inside the key file), announces its coded capabilities and repeats the
-announce while connected (every announce is a new signed envelope), answers the broker's busy question, takes
+announce while connected (every announce is a new signed envelope), answers the broker's offers (`ready` when idle,
+`busy` with the length of its queue), takes
 tasks (only ones signed by the master), keeps its own first-in-first-out queue on disk, runs one task at a time
-and sends signed results. This app is the `nats-role-client` skill (commit in `docs/SKILL-COMMIT`, full text in
+and sends signed results. A task with code (the client announces `repo`; git is in the image) names a PUBLIC temp git
+repo: the client clones it at the signed commit, its runner works in it, the client scans the change and publishes it
+as ONE commit in its OWN public result repo, and returns only that repo's name. This app is the `nats-role-client` skill (commit in `docs/SKILL-COMMIT`, full text in
 `docs/SKILL.md`) made into a long-running service. The client makes NO key.
 
 ## Quick start A: container (the lab does exactly this, see `../README.md`)
@@ -78,12 +81,31 @@ read from the BROKER's register (`docker exec nats-broker ./app.sh show register
   `QNX_SESSION_WAIT` seconds for the master's session note, then its runner reaches the session instance through
   the broker at `$QNX_BRIDGE_URL`; without a session the result is `blocked` with the finding `no_session`.
 
+## Tasks with code (the tag `repo` in `QNX_CAPS`)
+
+- Clone only from `QNX_REPO_ALLOW` (URL prefixes; default `https://,ssh://,git://`; the lab names the master's host
+  `git://172.31.250.20/`), at the commit the signed task names; `repo not taken T repo_url_not_allowed` and a
+  `blocked` result otherwise (sheets G2).
+- The runner's change is scanned BEFORE anything is published (the same deny list as the master's slice scan, by name
+  and content, no links): `result repo not made T secret_in_result` / `link_in_result`, the result is `error` with
+  that code, nothing is published. No change: `result T no repo (the runner changed nothing)`.
+- The result repo: ONE commit on the task's commit, in `QNX_RESULT_ROOT` (default `<state>/result-repos`), read by the
+  master under `QNX_RESULT_URL_BASE` (lab: this client's own git daemon, `git://<its address>/`); on a real node
+  `QNX_PUBLISH_CMD` names the shipped `examples/publish-github.sh` with the client's OWN token file
+  (`QNX_GIT_TOKEN_FILE`, mode 600, never printed, never given to the runner). Kept `QNX_RESULT_KEEP_DAYS` days.
+- LAB ONLY: `QNX_LAB_GIT_DAEMON=DIR` makes `app.sh run` keep a read-only `git daemon` for DIR (the lab stand-in of
+  a public git host; `./app.sh status` names it).
+
 ## Runner
 
 `QNX_RUNNER` = your program, called as `CMD <task_dir>`; it writes `<task_dir>/result.json` with coded fields only.
-Empty = the sample runner. LAB ONLY: `tools/lab_runner.py` reads `QNX_STATE_DIR/lab-sleep` (seconds per task) and
-`lab-outcome` at each task, so a lab can make a client busy without a restart.
+Empty = the sample runner. The runner gets a MINIMAL environment: PATH, HOME, LANG and a few more (`RUNNER_ENV` in
+`tools/client.py`), the QNX_* values of its task (`QNX_TASK_ID`, `QNX_TASK_DIR`, for a task with code `QNX_REPO_DIR`,
+`QNX_REPO_BASE`) and the NAMES listed in `QNX_RUNNER_ENV`; a name that looks like a credential there is warned about
+in `client.log` (sheets E1). LAB ONLY: `tools/lab_runner.py` reads its switch files at each task from
+`QNX_STATE_DIR` (the lab names it in `QNX_RUNNER_ENV`): `lab-sleep` (seconds per task), `lab-outcome`, `lab-edit`,
+`lab-no-edit`, `lab-big`, `lab-link`, so a lab can make a client busy or change its work without a restart.
 
 ## Tests
 
-Self-test: `./app.sh selftest`. Sheets (features C1-C6; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
+Self-test: `./app.sh selftest`. Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.

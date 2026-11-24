@@ -22,6 +22,25 @@ supervisor_pid() {
 # nap SECONDS: a sleep that ends at once when a signal comes (the trap then runs without delay).
 nap() { sleep "$1" & wait $! 2>/dev/null; }
 
+# ---- (lab) the stand-in of a PUBLIC git host ----
+# QNX_LAB_GIT_DAEMON=DIR: "app.sh run" keeps a git daemon that serves the temp repos under DIR READ-ONLY on
+# git://<this node>:${QNX_LAB_GIT_PORT:-9418}/<name>.git (only repos with git-daemon-export-ok, which publish writes;
+# no push, no other path). Lab only: a real node publishes through QNX_PUBLISH_CMD to a real git host instead.
+GITD_PID="$APP_STATE/git-daemon.pid"
+githost_pid() { local p; p="$(cat "$GITD_PID" 2>/dev/null)" && [ -n "$p" ] && [ -r "/proc/$p/cmdline" ] && \
+                tr '\0' ' ' < "/proc/$p/cmdline" | grep -q 'daemon' && echo "$p"; }
+githost_keep() {
+  [ -n "$QNX_LAB_GIT_DAEMON" ] || return 0
+  githost_pid > /dev/null && return 0
+  command -v git > /dev/null || { app_log "lab git host stand-in: no git on this node"; return 1; }
+  mkdir -p "$QNX_LAB_GIT_DAEMON"
+  git daemon --reuseaddr --listen=0.0.0.0 --port="${QNX_LAB_GIT_PORT:-9418}" --base-path="$QNX_LAB_GIT_DAEMON" \
+      --log-destination=stderr --verbose "$QNX_LAB_GIT_DAEMON" >> "$APP_STATE/git-daemon.log" 2>&1 < /dev/null &
+  echo "$!" > "$GITD_PID"
+  app_log "lab git host stand-in: git daemon (pid $!) serves $QNX_LAB_GIT_DAEMON read-only on port ${QNX_LAB_GIT_PORT:-9418}"
+}
+githost_stop() { local p; p="$(githost_pid)" && kill "$p" 2>/dev/null; rm -f "$GITD_PID"; }
+
 # app_run: FOREGROUND mode for a container (PID 1) or a service manager. Makes the set-up when it is missing,
 # starts the services, starts them again when one of them ended, stops them on TERM or INT. Restart-safe: all
 # state is in $APP_STATE and the keys directory; a pid file left by an earlier life is never trusted (common.sh).
@@ -36,6 +55,7 @@ app_run() {
   trap 'STOPPING=1' TERM INT
   app_log "run begins: version $APP_VERSION, config $CONF, state $APP_STATE, retry ${retry}s up to ${rmax}s"
   while [ -z "$STOPPING" ]; do
+    githost_keep
     if ! role_set_up; then
       if "$SKILL_DIR/setup.sh" >> "$APP_LOG" 2>&1 && role_set_up; then app_log "set-up made"; else
         fails=$((fails+1)); d="$(wait_s)"; app_log "set-up not possible yet (try $fails; see the lines above in $APP_LOG); again in ${d}s"; nap "$d"; continue
@@ -59,6 +79,7 @@ app_run() {
   done
   app_log "stop asked: stopping the services"
   "$SKILL_DIR/run.sh" stop >> "$APP_LOG" 2>&1
+  githost_stop
   rm -f "$APP_PID"
   app_log "run ended"
   exit 0
@@ -82,6 +103,10 @@ app_status() {
   if role_set_up; then echo "set-up: made"; else echo "set-up: NOT made (./app.sh setup)"; fi
   if p="$(supervisor_pid)"; then echo "supervisor (app.sh run): running, pid $p"; else echo "supervisor (app.sh run): not running (services are started by hand: ./app.sh start)"; fi
   "$SKILL_DIR/run.sh" status
+  if [ -n "$QNX_LAB_GIT_DAEMON" ]; then
+    if p="$(githost_pid)"; then echo "lab git host stand-in: running, pid $p, serves $QNX_LAB_GIT_DAEMON on port ${QNX_LAB_GIT_PORT:-9418}"
+    else echo "lab git host stand-in: NOT running (app.sh run starts it)"; fi
+  fi
   if role_running; then echo "verdict: UP"; return 0; else echo "verdict: DOWN"; return 1; fi
 }
 
