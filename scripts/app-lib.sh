@@ -67,7 +67,7 @@ app_run() {
       nap "${QNX_APP_WATCH:-2}"
       continue
     fi
-    [ "$was" = "up" ] && app_log "a service ended: starting again"
+    [ "$was" = "up" ] && app_log "a service ended: starting again ($("$SKILL_DIR/run.sh" status 2>&1 | grep -E '^(server|dispatcher|master service|client):' | tr '\n' ';' | cut -c1-200))"
     was="down"
     if "$SKILL_DIR/run.sh" start >> "$APP_LOG" 2>&1; then
       app_log "start: PASS"
