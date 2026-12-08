@@ -53,6 +53,24 @@ then `./app.sh keylist send`. For a lab client the master makes a throwaway key 
 | `queue` | the client's own queue |
 | `whoami [KEYFILE]` | PUBLIC key, cid, broker address of a key file |
 | `connect-test [KEYFILE]` | one connection with the key file: PASS when the broker accepts the key |
+| `result TASK_ID --repo OWNER/NAME [--outcome pass\|fail\|blocked\|error] [--note TEXT]` | (1.2.0, a fixer) the signed result of a task that waits for its fixer; for a task that is done already (e.g. passed by the runner) a LATER result that names the fix repo. Exit 0 = acknowledged by the broker (or kept in the outbox), 2 = refused (`bad_fix_repo`, `bad_note`, `unknown_task`, `nothing_new`, `runner_busy`) |
+| `progress TASK_ID TEXT` | (1.2.0, a fixer) one short line about the work: sent at once and kept as the answer to the master's `ask-progress` |
+
+### A fixer behind the client (apps 1.2.0)
+
+A task that carries a file `FIX.md` (in its files, or at the top of its temp git repo) is NOT given to the runner (`QNX_FIXER=auto`, the default; `all` = every task,
+`off` = the runner always). It stays in progress (`queue`: `in progress: t-... (waits for the fixer's result ...)`;
+offers are answered busy) until the fixer sends `./app.sh result t-... --repo OWNER/NAME`, or the master withdraws it; a
+restart keeps the wait. The fixer reads the task from `$QNX_STATE_DIR/tasks/<id>/files/` (what came over NATS).
+Only a NAME travels, always with its host and owner: `https://HOST/OWNER/NAME` (the fixer types `OWNER/NAME`, the
+host is `QNX_FIX_HOST`, default `github.com`; a bare `NAME` takes `--owner OWNER` or `QNX_FIX_OWNER`, else it is
+refused `bad_fix_repo`; no user, password, port or query), and one
+line of text (`--note`, at most 300 printable characters, no key-like text): never code. The commands hand the
+request to the RUNNING client (request files in `$QNX_STATE_DIR/requests`), which signs and sends it on its own
+connection. The master asks `ask-progress`: the client answers with a signed status `progress` (phase
+`waiting_fixer|running|queued|done`, the fixer's last line, or "working, no result yet"). The `result_hash` of a
+result covers the fix repo name and the note too (two later results with another repo have another hash); the
+master compares only outcome, steps and findings between two results of one task.
 
 ## State (all under `QNX_STATE_DIR`, restart-safe)
 

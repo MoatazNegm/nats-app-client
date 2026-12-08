@@ -481,27 +481,98 @@ def answer_headers(h):
 
 OUTCOMES =("pass", "fail", "blocked", "error")
 
-def result_hash(outcome, steps, findings):
-    return sha256hex(canon({"outcome": outcome, "steps": steps, "findings": findings}))
+def result_hash(outcome, steps, findings, fix_repo=None, note=None):
+    """(apps 1.2.0) A fixer's fix repo name and note are covered too, when there: two later results that name a
+    different repo or note have different hashes. A result without them keeps the hash of 1.1.0."""
+    d = {"outcome": outcome, "steps": steps, "findings": findings}
+    if fix_repo:
+        d["fix_repo"] = fix_repo
+    if note:
+        d["note"] = note
+    return sha256hex(canon(d))
 
-def make_result(task_id, task_hash, outcome, steps=None, findings=None, repo=None):
+def core_hash(r):
+    """The hash of what is compared between two results of the same task (outcome, steps, findings): a gold
+    answer or a quorum pair; the fixer's repo name and note are not compared."""
+    return result_hash(r["outcome"], r["steps"], r["findings"])
+
+# ---------- what a fixer (a human or an agent behind a client) adds: the NAME of its fix repo, one short line ----------
+# (apps 1.2.0) Only a name and one line of text travel, never code. A fix repo is named as NAME, OWNER/NAME or
+# https://HOST/OWNER/NAME: no user, password, token, port or query can be written in that form. A note is ONE line
+# of at most NOTE_MAX printable characters, with no URL that carries a user or a password and nothing shaped like a
+# key or a token. Both ride in a result (fix_repo, note) and in a status of the state "progress" (note).
+FIX_REPO_RE = re.compile(r"^(?:https://[A-Za-z0-9][A-Za-z0-9.-]{0,99}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}/"
+                         r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")   # the OWNER is always named (G6)
+FIX_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$")
+
+def qualify_fix_repo(s, owner=None, host=None):
+    """(apps 1.2.0) What a fixer typed -> the form that travels: https://HOST/OWNER/NAME. A bare NAME takes the
+    OWNER given (--owner, QNX_FIX_OWNER); OWNER/NAME takes HOST (QNX_FIX_HOST, default github.com)."""
+    if not isinstance(s, str) or not s:
+        raise Refused("bad_fix_repo")
+    if "/" not in s:
+        if not owner:
+            raise Refused("bad_fix_repo", "name the owner: --repo OWNER/NAME, or --owner OWNER, or QNX_FIX_OWNER")
+        s = "%s/%s" % (owner, s)
+    if not s.startswith("https://"):
+        host = host or "github.com"
+        if not FIX_HOST_RE.fullmatch(host):
+            raise Refused("bad_fix_repo", "host")
+        s = "https://%s/%s" % (host, s)
+    return check_fix_repo(s)
+NOTE_MAX = 300
+FIX_FIELDS = ("fix_repo", "note")
+
+def check_fix_repo(s):
+    if not isinstance(s, str) or not FIX_REPO_RE.fullmatch(s) or denied_text(s.encode()):
+        raise Refused("bad_fix_repo")
+    return s
+
+def check_note(s):
+    if not isinstance(s, str) or not 1 <= len(s) <= NOTE_MAX or not s.isprintable() or \
+            re.search(r"://[^/\s]*@", s) or denied_text(s.encode()):
+        raise Refused("bad_note")
+    return s
+
+def check_fix_fields(d):
+    """The fixer's fields of a result or a status, when there: fix_repo (check_fix_repo), note (check_note)."""
+    if "fix_repo" in d:
+        check_fix_repo(d["fix_repo"])
+    if "note" in d:
+        check_note(d["note"])
+    return d
+
+def check_status(d):
+    """A client's status: short codes only (check_coded), and the fixer's note / fix_repo by their own rules."""
+    if not isinstance(d, dict):
+        raise Refused("bad_status")
+    check_coded({k: v for k, v in d.items() if k not in FIX_FIELDS})
+    return check_fix_fields(d)
+
+def make_result(task_id, task_hash, outcome, steps=None, findings=None, repo=None, fix_repo=None, note=None):
     steps, findings = steps or [], findings or []
     r = {"task_id": task_id, "task_hash": task_hash, "outcome": outcome, "steps": steps,
-         "findings": findings, "result_hash": result_hash(outcome, steps, findings)}
+         "findings": findings, "result_hash": result_hash(outcome, steps, findings, fix_repo, note)}
     if repo:                        # the NAME of the client's temp repo with its work (a task with code), never the work
         r["repo"] = repo
+    if fix_repo:                    # the NAME of the fixer's own (public) fix repo, never the fix
+        r["fix_repo"] = fix_repo
+    if note:
+        r["note"] = note
     check_result(r)
     return r
 
 def check_result(r):
     """Result {task_id, task_hash, outcome, steps[{n,r}], findings[{code,step,sev}], result_hash}
-    and, for a task with code only, repo {url, ref, head} (check_result_repo)."""
-    if not isinstance(r, dict) or set(r) - {"repo"} != {"task_id", "task_hash", "outcome", "steps", "findings",
-                                                        "result_hash"}:
+    and, for a task with code only, repo {url, ref, head} (check_result_repo); a fixer's result may also name its
+    fix repo (fix_repo) and carry one short line (note): check_fix_fields."""
+    if not isinstance(r, dict) or set(r) - {"repo", "fix_repo", "note"} != {"task_id", "task_hash", "outcome", "steps",
+                                                                            "findings", "result_hash"}:
         raise Refused("bad_result", "fields")
-    check_coded({k: v for k, v in r.items() if k != "repo"})
+    check_coded({k: v for k, v in r.items() if k not in ("repo",) + FIX_FIELDS})
     if "repo" in r:
         check_result_repo(r["repo"])
+    check_fix_fields(r)
     if r["outcome"] not in OUTCOMES or not ID_RE.match(str(r["task_id"])) or \
             not HEX64_RE.match(str(r["task_hash"])):
         raise Refused("bad_result", "outcome, task_id or task_hash")
@@ -513,7 +584,7 @@ def check_result(r):
     for f in r["findings"]:
         if not isinstance(f, dict) or not set(f) <= {"code", "step", "sev"} or "code" not in f:
             raise Refused("bad_result", "finding")
-    if r["result_hash"] != result_hash(r["outcome"], r["steps"], r["findings"]):
+    if r["result_hash"] != result_hash(r["outcome"], r["steps"], r["findings"], r.get("fix_repo"), r.get("note")):
         raise Refused("bad_result", "result_hash")
     return r
 

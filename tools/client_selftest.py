@@ -99,6 +99,32 @@ def main():
                  "the scan before a result repo is published finds a denied name, a key-like text and a link, and not the clean edit")
         else:
             step(True, "the scan before a result repo is published (skipped: git is not installed; needed only for the capability repo)")
+        # (apps 1.2.0) a fixer's result and progress line: only a repo NAME and one short line travel
+        th = "a" * 64
+        r = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="Owner/qnx-fix-demo-20261208", note="fixed the guard")
+        step(r["fix_repo"] == "Owner/qnx-fix-demo-20261208" and q.check_result(r) and
+             q.check_result(q.make_result("t-0123456789abcdef", th, "fail", fix_repo="https://github.com/Owner/qnx-fix-x")),
+             "a result may name a fix repo (OWNER/NAME, https://HOST/OWNER/NAME) and carry one short note")
+        step(all(refused(lambda v=v: q.check_fix_repo(v), "bad_fix_repo") for v in
+                 ("https://u:p@github.com/o/r", "git@github.com:o/r", "o/r?token=1", "a b", "https://h:99/o/r", "", "-x",
+                  "qnx-fix-no-owner")),
+             "a fix repo with a user, password, port, query or space, or without an owner, is refused (bad_fix_repo)")
+        step(q.qualify_fix_repo("o/n") == "https://github.com/o/n" and q.qualify_fix_repo("n", "o", "git.lab") ==
+             "https://git.lab/o/n" and refused(lambda: q.qualify_fix_repo("n"), "bad_fix_repo"),
+             "a fix repo travels as https://HOST/OWNER/NAME; a bare NAME without an owner is refused")
+        h1 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="o/a")["result_hash"]
+        h2 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="o/b")["result_hash"]
+        h3 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="o/a", note="x")["result_hash"]
+        h0 = q.make_result("t-0123456789abcdef", th, "pass")["result_hash"]
+        step(len({h0, h1, h2, h3}) == 4 and h0 == q.result_hash("pass", [], []) and q.core_hash(r) == h0,
+             "the result hash covers the fix repo and the note (a result without them keeps its old hash)")
+        step(all(refused(lambda v=v: q.check_note(v), "bad_note") for v in
+                 ("x" * 301, "two\nlines", "see https://u:pw@host/x", "", "-----BEGIN PRIVATE KEY-----")),
+             "a note longer than 300 characters, of two lines, with a URL with a password or a key-like text is refused (bad_note)")
+        step(q.check_status({"task_id": "t-1", "state": "progress", "phase": "waiting_fixer", "note": "working, no result yet"})
+             and refused(lambda: q.check_status({"state": "free text here"}), "not_coded"),
+             "a progress status carries a note; every other field of a status stays a short code")
+        step(refused(lambda: q.check_result(dict(r, extra="x")), "bad_result"), "a result with any other extra field is refused")
         os.environ["QNX_SELFTEST_HOSTCRED"] = "x"
         try:
             names = c.RUNNER_ENV + tuple(c.runner_env_names("QNX_SELFTEST_OK"))

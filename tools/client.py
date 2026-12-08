@@ -8,6 +8,11 @@ run           connect with the key file from the user, announce, answer the brok
               then put the work into this client's OWN temp repo (public) and name that repo in the result
 check         only prove the connection: key file, pinned authority, key accepted by the broker
 queue         show the own queue and what is in progress
+result        (a fixer) the result of a task that waits for a fixer, or a later result of a task that is done:
+              result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT]; the running client signs
+              and sends it (only the repo NAME and one short line travel, never code)
+progress      (a fixer) one short line about the work on a task: progress TASK_ID TEXT; kept by the running client,
+              sent at once, and given as the answer when the master asks (ask-progress)
 release-hash  print the sha256 of this client program's release (the user puts it into key files)
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
@@ -18,7 +23,8 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         read_secret_file, request_json, result_expiry, seal, sha256hex, store_chunk, valid_pub, write_json,
                         answer_headers, b64e, b64d, single_instance, write_pid, HEX64_RE, CODE_RE,
                         allow_list, git_env, publish_repo, url_allowed,
-                        deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT)
+                        deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT,
+                        check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo)
 
 CLIENT_VERSION = "qnxc-1.0"
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -37,6 +43,7 @@ def runner_env_names(text):
                 "(never a NAME=VALUE pair, never a value)" % n[:40])
     return names
 HERE = os.path.dirname(os.path.abspath(__file__))
+FIXER_MODES = ("auto", "all", "off")   # which tasks wait for a fixer's result instead of the runner (--fixer, QNX_FIXER)
 
 def release_hash():
     h = hashlib.sha256()
@@ -99,6 +106,8 @@ class Client:
                 self.terms = sha256hex(f.read())             # announcing this hash is the acceptance (18.3)
         self.st = read_json(self.p("state.json")) or {"queue": [], "running": None, "tasks": {}, "done": {},
                                                       "outbox": {}, "seen": {}, "sessions": {}}
+        self.st.setdefault("waiting", {})                     # task id -> {since, result}: tasks that wait for a fixer
+        self.st.setdefault("progress", {})                    # task id -> {note, at}: the fixer's last progress line
         if self.st["running"]:                                # a task cut off by a restart runs again first
             self.st["queue"].insert(0, self.st["running"])
             self.st["running"] = None
@@ -133,6 +142,8 @@ class Client:
     # ---------- connection and announce ----------
     async def run(self):
         self.wake, self.stop, self.session_ev = asyncio.Event(), asyncio.Event(), asyncio.Event()   # in the running loop
+        self.fix_ev = asyncio.Event()                         # a fixer's result came (./app.sh result)
+        self.flush_lock = asyncio.Lock()
         async def err(e):
             if "authorization violation" in str(e).lower():
                 self.auth_errors += 1
@@ -163,7 +174,8 @@ class Client:
         await self.nc.subscribe(S.down(self.cid, "*"), queue="one", cb=self.on_down)
         for s in (signal.SIGTERM, signal.SIGINT):
             asyncio.get_event_loop().add_signal_handler(s, self.stop.set)
-        tasks = [asyncio.ensure_future(self.announce_loop()), asyncio.ensure_future(self.worker())]
+        tasks = [asyncio.ensure_future(self.announce_loop()), asyncio.ensure_future(self.worker()),
+                 asyncio.ensure_future(self.requests_loop())]
         self.wake.set()
         await self.stop.wait()
         for t in tasks:
@@ -350,6 +362,12 @@ class Client:
                     old.get("verdict"), old.get("why"), d.get("verdict"), d.get("why")))
             else:
                 write_json(path, env)
+        elif typ == "progress_ask":                                         # the master asks how the work goes
+            q = str(d.get("q", ""))
+            if not CODE_RE.fullmatch(q):
+                raise Refused("bad_notice")
+            self.log("progress asked by the master for", tid)
+            asyncio.ensure_future(self.send_progress(tid, q))
         elif typ == "withdraw":
             if tid in self.st["queue"]:
                 self.st["queue"].remove(tid)
@@ -410,6 +428,7 @@ class Client:
                 write_json(sf, self.st["sessions"][tid])
                 server = await asyncio.start_server(lambda r, w: self.bridge(tid, r, w), "127.0.0.1", 0)
                 env.update(QNX_SESSION_FILE=sf, QNX_BRIDGE_URL="http://127.0.0.1:%d" % server.sockets[0].getsockname()[1])
+        fix = None
         if res is None and bref and tid not in self.cancelled:              # a task with code: its temp git repo
             try:
                 repo = await self.fetch_repo(tid, bref)
@@ -420,6 +439,9 @@ class Client:
             except Exception as e:
                 self.log("repo not taken", tid, type(e).__name__, str(e)[:160])
                 res = ("blocked", [], [{"code": "repo_fetch_failed"}])
+        if res is None and self.needs_fixer(task, repo) and tid not in self.cancelled:  # a fixer works on it, not the runner
+            fix = await self.wait_fixer(tid)
+            res = (fix["outcome"], [], []) if fix else ("error", [], [{"code": "no_fixer_result"}])
         if res is None and tid not in self.cancelled:
             rf = self.p("tasks", tid, "result.json")
             try:
@@ -452,13 +474,178 @@ class Client:
             self.st["done"][tid] = {"at": now(), "outcome": "withdrawn"}
             return
         try:
-            result = make_result(tid, task["task_hash"], *res, repo=patch)  # coded fields only, or refused here
+            result = make_result(tid, task["task_hash"], *res, repo=patch,  # coded fields only, or refused here
+                                 fix_repo=(fix or {}).get("fix_repo"), note=(fix or {}).get("note"))
         except Refused:
             result = make_result(tid, task["task_hash"], "error", [], [{"code": "result_not_coded"}])
         self.st["outbox"][tid] = result
         self.st["done"][tid] = {"at": now(), "outcome": result["outcome"], "task_expires_at": task["expires_at"]}
+        if result.get("fix_repo"):
+            self.st["done"][tid]["fix_repo"] = result["fix_repo"]
         self.save()
-        self.log("task done", tid, "outcome", result["outcome"], "(signed result goes to the broker)")
+        self.log("task done", tid, "outcome", result["outcome"], "fix repo", result.get("fix_repo", "-"),
+                 "(signed result goes to the broker)")
+
+    # ---------- a fixer (a human or an agent) instead of the runner (apps 1.2.0) ----------
+    def needs_fixer(self, task, repo=None):
+        """auto (default): a task that carries a FIX.md (in its files, or at the top of its temp git repo) waits for
+        a fixer; all: every task; off: none (the runner)."""
+        mode = self.a.fixer
+        return mode == "all" or (mode == "auto" and (any(f.get("name") == "FIX.md" for f in task.get("files", []))
+                                                     or bool(repo and os.path.isfile(os.path.join(repo, "FIX.md")))))
+
+    async def wait_fixer(self, tid):
+        """The task stays in progress (this client answers busy to offers) until the fixer's result comes through
+        ./app.sh result, or the master withdraws it. Kept on disk: a restart waits again."""
+        w = self.st["waiting"].setdefault(tid, {"since": now()})
+        self.save()
+        self.log("task", tid, "waits for the fixer's result (./app.sh result %s --repo OWNER/NAME)" % tid)
+        while tid not in self.cancelled and not w.get("result"):
+            self.fix_ev.clear()
+            try:
+                await asyncio.wait_for(self.fix_ev.wait(), 1.0)
+            except asyncio.TimeoutError:
+                pass
+            w = self.st["waiting"].get(tid) or w
+        self.st["waiting"].pop(tid, None)
+        self.save()
+        return w.get("result")
+
+    def task_data(self, tid):
+        t = self.st["tasks"].get(tid)
+        return t["env"]["data"] if t else read_json(self.p("tasks", tid, "task.json"))
+
+    def phase_of(self, tid):
+        """(phase code, the automatic line) of a task as this client holds it."""
+        if tid in self.st["waiting"]:
+            return "waiting_fixer", "working, no result yet"
+        if tid == self.st["running"]:
+            return "running", "the runner works on it, no result yet"
+        if tid in self.st["queue"]:
+            return "queued", "queued, place %d" % (self.st["queue"].index(tid) + 1)
+        if tid in self.st["done"]:
+            d = self.st["done"][tid]
+            return "done", "done, outcome %s%s" % (d.get("outcome"), ", fix repo %s" % d["fix_repo"] if d.get("fix_repo") else "")
+        return "unknown", "this client does not hold the task"
+
+    async def send_progress(self, tid, q=""):
+        """A signed status {state: progress, phase, note[, fix_repo][, re]}: the fixer's last line, or the automatic
+        one. Sent when the master asks (re = its question) and when the fixer gives a line. True: the broker took it."""
+        phase, auto = self.phase_of(tid)
+        p = self.st["progress"].get(tid)
+        d = {"task_id": tid, "state": "progress", "phase": phase, "note": p["note"] if p else auto}
+        if q:
+            d["re"] = q
+        fr = (self.st["done"].get(tid) or {}).get("fix_repo")
+        if fr:
+            d["fix_repo"] = fr
+        exp = result_expiry((self.task_data(tid) or {}).get("expires_at", 0))
+        try:
+            res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed("status", d, task_id=tid, expires_at=exp),
+                                               timeout=5)).data)
+            ok = bool(res.get("ok"))
+        except Exception as e:
+            ok = False
+            self.log("progress not sent", tid, type(e).__name__)
+        self.log("progress of", tid, "sent:", phase, "(acknowledged)" if ok else "(NOT acknowledged)")
+        return ok
+
+    async def requests_loop(self):
+        """The commands of the fixer (./app.sh result, ./app.sh progress) reach the running client as request files
+        in <state dir>/requests (mode 700): one connection, one sequence of signed messages."""
+        rd = self.p("requests")
+        os.makedirs(rd, mode=0o700, exist_ok=True)
+        while True:
+            for f in sorted(os.listdir(rd)):
+                if not f.endswith(".req.json"):
+                    continue
+                path = os.path.join(rd, f)
+                req = read_json(path)
+                try:
+                    os.remove(path)
+                except OSError:
+                    continue
+                try:
+                    ans = await self.handle_request(req if isinstance(req, dict) else {})
+                except Refused as r:
+                    ans = {"ok": False, "msg": "REFUSED: %s%s" % (r.code, (": " + r.detail) if r.detail else "")}
+                except Exception:
+                    self.log("error", traceback.format_exc()[-400:])
+                    ans = {"ok": False, "msg": "REFUSED: internal"}
+                write_json(os.path.join(rd, f[:-len(".req.json")] + ".ans.json"), ans)
+            await asyncio.sleep(0.3)
+
+    async def acked(self, key, secs=10):
+        end = time.time() + secs
+        while key in self.st["outbox"] and time.time() < end:
+            await self.flush_outbox()
+            if key in self.st["outbox"]:
+                await asyncio.sleep(0.5)
+        return key not in self.st["outbox"]
+
+    async def handle_request(self, req):
+        kind, tid = req.get("kind"), str(req.get("task_id", ""))
+        if not ID_RE.fullmatch(tid):
+            raise Refused("bad_task_id")
+        if kind == "progress":
+            check_note(req.get("note"))
+            if self.phase_of(tid)[0] == "unknown":
+                raise Refused("unknown_task", "this client does not hold %s" % tid)
+            self.st["progress"][tid] = {"note": req["note"], "at": now()}
+            self.save()
+            ok = await self.send_progress(tid)
+            return {"ok": True, "msg": "progress of %s kept (the answer to the master's next ask-progress) and sent: %s"
+                    % (tid, "acknowledged by the broker" if ok else "NOT acknowledged (the master gets it when it asks)")}
+        if kind != "result":
+            raise Refused("bad_request")
+        outcome, fix_repo, note = req.get("outcome") or "pass", req.get("fix_repo"), req.get("note")
+        if outcome not in OUTCOMES:
+            raise Refused("bad_outcome", "one of %s" % ", ".join(OUTCOMES))
+        if fix_repo:                                    # (G6) the travelling form names the host and the owner
+            fix_repo = qualify_fix_repo(fix_repo, req.get("owner") or self.a.fix_owner, self.a.fix_host)
+        if note:
+            check_note(note)
+        fix = {"outcome": outcome, "fix_repo": fix_repo or None, "note": note or None}
+        what = "outcome %s, fix repo %s" % (outcome, fix_repo or "-")
+        if tid in self.st["waiting"]:                                   # the task waits for this fixer: it ends now
+            self.st["waiting"][tid]["result"] = fix
+            self.save()
+            self.fix_ev.set()
+            end = time.time() + 10
+            while tid not in self.st["done"] and time.time() < end:
+                await asyncio.sleep(0.2)
+            ok = tid in self.st["done"] and await self.acked(tid)
+            return {"ok": True, "msg": "result of %s (%s) signed and sent: %s" % (
+                tid, what, "acknowledged by the broker" if ok else "kept in the outbox, sent again by itself")}
+        if tid == self.st["running"]:
+            raise Refused("runner_busy", "the runner works on %s; its own result comes when it ends" % tid)
+        task = self.task_data(tid)
+        if not task:
+            raise Refused("unknown_task", "this client does not hold %s" % tid)
+        if tid in self.st["queue"]:                                     # not started yet: done with this result
+            self.st["queue"].remove(tid)
+            key, follow = tid, False
+        elif tid in self.st["done"]:                                    # a later result (e.g. after an automatic pass)
+            if not (fix_repo or note):
+                raise Refused("nothing_new", "a later result names a fix repo (--repo) or a note (--note)")
+            key, follow = "%s~%s" % (tid, secrets.token_hex(4)), True
+        else:
+            raise Refused("unknown_task", "this client does not hold %s" % tid)
+        result = make_result(tid, task["task_hash"], outcome, [], [], fix_repo=fix_repo, note=note)
+        self.st["outbox"][key] = result
+        d = self.st["done"].setdefault(tid, {"at": now(), "outcome": outcome, "task_expires_at": task["expires_at"]})
+        if follow:
+            d["followups"] = d.get("followups", 0) + 1
+        else:
+            self.st["tasks"].pop(tid, None)
+        if fix_repo:
+            d["fix_repo"] = fix_repo
+        self.save()
+        self.log("fixer result", "(later result)" if follow else "", tid, what)
+        ok = await self.acked(key)
+        return {"ok": True, "msg": "%s of %s (%s) signed and sent: %s" % (
+            "later result" if follow else "result", tid, what,
+            "acknowledged by the broker" if ok else "kept in the outbox, sent again by itself")}
 
     # ---------- the temp git repo of a task with code ----------
     async def git(self, cwd, *args, binary=False):
@@ -559,13 +746,18 @@ class Client:
             pass
 
     async def flush_outbox(self):
-        for tid, result in list(self.st["outbox"].items()):               # every try is a NEW signed envelope
+        async with self.flush_lock:                                        # one flush at a time: a result is never sent twice
+            await self._flush_outbox()
+
+    async def _flush_outbox(self):
+        for key, result in list(self.st["outbox"].items()):               # every try is a NEW signed envelope
+            tid = result["task_id"]                                        # (key: the task id, or TASK~x for a later result)
             try:                                                           # that lives as long as its task (18.6 step 7)
                 exp = result_expiry((self.st["done"].get(tid) or {}).get("task_expires_at", 0))
                 res = loads((await self.nc.request(S.up(self.cid, "result"), self.sealed("result", result, task_id=tid,
                                                                                          expires_at=exp), timeout=5)).data)
-                if res.get("ok"):
-                    del self.st["outbox"][tid]
+                if res.get("ok") and key in self.st["outbox"]:
+                    del self.st["outbox"][key]
                     self.save()
             except Exception as e:
                 self.log("result not acknowledged yet", tid, type(e).__name__)
@@ -619,9 +811,56 @@ async def check(a):
     print("connected and accepted: cid %s at %s (authority pinned, master key %s...)" % (key.cid, kf["broker_url"],
                                                                                         kf["master_public_key"][:8]))
 
+def ask_client(a):
+    """result / progress: a request file for the RUNNING client (it holds the connection and signs), then its answer."""
+    sd = a.state_dir or die("--state-dir is required")
+    if not a.task_id:
+        die("usage: result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT] | progress TASK_ID TEXT")
+    if a.cmd == "progress":
+        if not a.text:
+            die("usage: progress TASK_ID TEXT (one short line)")
+        req = {"kind": "progress", "task_id": a.task_id, "note": a.text}
+    else:
+        req = {"kind": "result", "task_id": a.task_id, "outcome": a.outcome, "fix_repo": a.fix_repo, "note": a.note,
+               "owner": a.owner}
+    if not pid_running(os.path.join(sd, "client.pid")):
+        die("the client does not run (./app.sh start): nothing was sent", 3)
+    rd = os.path.join(sd, "requests")
+    os.makedirs(rd, mode=0o700, exist_ok=True)
+    rid = "%d-%s" % (time.time(), secrets.token_hex(6))
+    req_p, ans_p = os.path.join(rd, rid + ".req.json"), os.path.join(rd, rid + ".ans.json")
+    write_json(req_p, req)
+    end = time.time() + 40
+    while time.time() < end and not os.path.exists(ans_p):
+        time.sleep(0.2)
+    ans = read_json(ans_p)
+    if not ans:
+        try:
+            os.remove(req_p)
+            die("the running client did not take the request within 40 s: nothing was sent", 3)
+        except OSError:
+            die("the running client took the request but did not answer within 40 s (see ./app.sh logs)", 3)
+    os.remove(ans_p)
+    print(ans.get("msg", ""))
+    sys.exit(0 if ans.get("ok") else 2)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["run", "check", "queue", "release-hash"])
+    ap.add_argument("cmd", choices=["run", "check", "queue", "release-hash", "result", "progress"])
+    ap.add_argument("task_id", nargs="?", help="result, progress: the task id")
+    ap.add_argument("text", nargs="?", help="progress: one short line")
+    ap.add_argument("--repo", dest="fix_repo", help="result: the fixer's fix repo: OWNER/NAME or https://HOST/OWNER/NAME "
+                    "(a bare NAME needs --owner or QNX_FIX_OWNER); it travels as https://HOST/OWNER/NAME")
+    ap.add_argument("--owner", help="result: the owner of a fix repo given as a bare NAME")
+    ap.add_argument("--fix-owner", default=os.environ.get("QNX_FIX_OWNER", ""),
+                    help="run: the owner a bare fix repo NAME takes (QNX_FIX_OWNER; empty: a bare NAME is refused)")
+    ap.add_argument("--fix-host", default=os.environ.get("QNX_FIX_HOST", "") or "github.com",
+                    help="run: the host of a fix repo given as OWNER/NAME (QNX_FIX_HOST, default github.com)")
+    ap.add_argument("--outcome", default="pass", help="result: pass | fail | blocked | error (default pass)")
+    ap.add_argument("--note", help="result: one short line (at most 300 characters)")
+    ap.add_argument("--fixer", default="auto", choices=FIXER_MODES,
+                    help="which tasks wait for a fixer's result (./app.sh result) instead of the runner: auto = a task "
+                         "that carries FIX.md (default), all, off")
     ap.add_argument("--key-file", help="the key file from the user (mode 600)")
     ap.add_argument("--state-dir", help="the client's own directory (queue, task files, receipts)")
     ap.add_argument("--caps", default="", help="capability tags, comma separated (vocabulary: %s)" % ",".join(VOCAB))
@@ -653,9 +892,14 @@ def main():
             print(release_hash())
         elif a.cmd == "queue":
             st = read_json(os.path.join(a.state_dir or die("--state-dir is required"), "state.json")) or {}
+            run = st.get("running") or "-"
+            if run in st.get("waiting", {}):
+                run += " (waits for the fixer's result: ./app.sh result %s --repo OWNER/NAME)" % run
             print("in progress: %s\nqueued: %s\ndone: %d\nresults not yet acknowledged: %s" % (
-                st.get("running") or "-", ",".join(st.get("queue", [])) or "-", len(st.get("done", {})),
+                run, ",".join(st.get("queue", [])) or "-", len(st.get("done", {})),
                 ",".join(st.get("outbox", {})) or "-"))
+        elif a.cmd in ("result", "progress"):
+            ask_client(a)
         elif a.cmd == "check":
             asyncio.run(check(a if a.key_file else die("--key-file is required")))
         else:
