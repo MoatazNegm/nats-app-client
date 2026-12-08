@@ -101,20 +101,24 @@ def main():
             step(True, "the scan before a result repo is published (skipped: git is not installed; needed only for the capability repo)")
         # (apps 1.2.0) a fixer's result and progress line: only a repo NAME and one short line travel
         th = "a" * 64
-        r = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="Owner/qnx-fix-demo-20261208", note="fixed the guard")
-        step(r["fix_repo"] == "Owner/qnx-fix-demo-20261208" and q.check_result(r) and
-             q.check_result(q.make_result("t-0123456789abcdef", th, "fail", fix_repo="https://github.com/Owner/qnx-fix-x")),
-             "a result may name a fix repo (OWNER/NAME, https://HOST/OWNER/NAME) and carry one short note")
+        r = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="https://github.com/Owner/qnx-fix-demo-20261208", note="fixed the guard")
+        step(r["fix_repo"] == "https://github.com/Owner/qnx-fix-demo-20261208" and q.check_result(r) and
+             q.check_result(q.make_result("t-0123456789abcdef", th, "fail", fix_repo="https://git.lab/Owner/qnx-fix-x")),
+             "a result may name a fix repo (https://HOST/OWNER/NAME) and carry one short note")
         step(all(refused(lambda v=v: q.check_fix_repo(v), "bad_fix_repo") for v in
                  ("https://u:p@github.com/o/r", "git@github.com:o/r", "o/r?token=1", "a b", "https://h:99/o/r", "", "-x",
-                  "qnx-fix-no-owner")),
-             "a fix repo with a user, password, port, query or space, or without an owner, is refused (bad_fix_repo)")
+                  "qnx-fix-no-owner", "Owner/qnx-fix-x", "https://github.com/name")),
+             "a fix repo with a user, password, port, query or space, without an owner, or without https://HOST is refused (bad_fix_repo)")
+        step(q.travel_fix_repo("qnx-fix-legacy") is None and q.travel_fix_repo("qnx-fix-legacy", "o") ==
+             "https://github.com/o/qnx-fix-legacy" and q.travel_fix_repo("o/n", None, "git.lab") == "https://git.lab/o/n"
+             and q.travel_fix_repo("https://u:p@github.com/o/n") is None and q.travel_fix_repo(None) is None,
+             "a fix repo kept before G6 is qualified when an owner is known, else left out (never raises)")
         step(q.qualify_fix_repo("o/n") == "https://github.com/o/n" and q.qualify_fix_repo("n", "o", "git.lab") ==
              "https://git.lab/o/n" and refused(lambda: q.qualify_fix_repo("n"), "bad_fix_repo"),
              "a fix repo travels as https://HOST/OWNER/NAME; a bare NAME without an owner is refused")
-        h1 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="o/a")["result_hash"]
-        h2 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="o/b")["result_hash"]
-        h3 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="o/a", note="x")["result_hash"]
+        h1 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="https://github.com/o/a")["result_hash"]
+        h2 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="https://github.com/o/b")["result_hash"]
+        h3 = q.make_result("t-0123456789abcdef", th, "pass", fix_repo="https://github.com/o/a", note="x")["result_hash"]
         h0 = q.make_result("t-0123456789abcdef", th, "pass")["result_hash"]
         step(len({h0, h1, h2, h3}) == 4 and h0 == q.result_hash("pass", [], []) and q.core_hash(r) == h0,
              "the result hash covers the fix repo and the note (a result without them keeps its old hash)")

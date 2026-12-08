@@ -24,7 +24,7 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         answer_headers, b64e, b64d, single_instance, write_pid, HEX64_RE, CODE_RE,
                         allow_list, git_env, publish_repo, url_allowed,
                         deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT,
-                        check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo)
+                        check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo)
 
 CLIENT_VERSION = "qnxc-1.0"
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -143,6 +143,7 @@ class Client:
     async def run(self):
         self.wake, self.stop, self.session_ev = asyncio.Event(), asyncio.Event(), asyncio.Event()   # in the running loop
         self.fix_ev = asyncio.Event()                         # a fixer's result came (./app.sh result)
+        self.fr_logged = set()                                # (1.2.1) tasks whose kept fix repo was logged as legacy
         self.flush_lock = asyncio.Lock()
         async def err(e):
             if "authorization violation" in str(e).lower():
@@ -525,18 +526,37 @@ class Client:
             return "queued", "queued, place %d" % (self.st["queue"].index(tid) + 1)
         if tid in self.st["done"]:
             d = self.st["done"][tid]
-            return "done", "done, outcome %s%s" % (d.get("outcome"), ", fix repo %s" % d["fix_repo"] if d.get("fix_repo") else "")
+            fr = self.kept_fix_repo(tid)
+            return "done", "done, outcome %s%s" % (d.get("outcome"), ", fix repo %s" % fr if fr else "")
         return "unknown", "this client does not hold the task"
+
+    def kept_fix_repo(self, tid):
+        """(apps 1.2.1, GAP-1) The fix repo kept for a done task, in the form that travels, or None: a value kept
+        before G6 (bare NAME, OWNER/NAME) is qualified with this client's QNX_FIX_OWNER / QNX_FIX_HOST; one that still
+        does not pass is left out of the status (logged once per task), never sent to be refused."""
+        fr = (self.st["done"].get(tid) or {}).get("fix_repo")
+        out = travel_fix_repo(fr, self.a.fix_owner, self.a.fix_host)
+        if fr and out != fr:
+            if tid not in self.fr_logged:
+                self.fr_logged.add(tid)
+                self.log("kept fix repo of", tid, "is not in the travelling form (kept before apps 1.2.0 G6):",
+                         ("sent as %s" % out) if out else "left out of the status (name the owner: QNX_FIX_OWNER)")
+        return out
 
     async def send_progress(self, tid, q=""):
         """A signed status {state: progress, phase, note[, fix_repo][, re]}: the fixer's last line, or the automatic
         one. Sent when the master asks (re = its question) and when the fixer gives a line. True: the broker took it."""
         phase, auto = self.phase_of(tid)
         p = self.st["progress"].get(tid)
-        d = {"task_id": tid, "state": "progress", "phase": phase, "note": p["note"] if p else auto}
+        note = p.get("note") if isinstance(p, dict) else None
+        try:
+            check_note(note)
+        except Refused:                     # (1.2.1) a kept line that no longer passes: the automatic line instead
+            note = auto
+        d = {"task_id": tid, "state": "progress", "phase": phase, "note": note}
         if q:
             d["re"] = q
-        fr = (self.st["done"].get(tid) or {}).get("fix_repo")
+        fr = self.kept_fix_repo(tid)        # (1.2.1, GAP-1) the travelling form only, else left out
         if fr:
             d["fix_repo"] = fr
         exp = result_expiry((self.task_data(tid) or {}).get("expires_at", 0))
@@ -605,6 +625,14 @@ class Client:
             fix_repo = qualify_fix_repo(fix_repo, req.get("owner") or self.a.fix_owner, self.a.fix_host)
         if note:
             check_note(note)
+        if not fix_repo and (tid in self.st["waiting"] or tid in self.st["queue"]):
+            # (1.2.1, N2) the FIRST result of a task by its fixer: the protocol's answer to a fix task is the NAME of
+            # the fix repo. A pass names it; a fixer who could not fix (fail, blocked, error) may leave it out but
+            # then says why in one line (--note), so the master never gets an empty answer.
+            if outcome == "pass":
+                raise Refused("no_fix_repo", "a fixer's pass names its fix repo: --repo OWNER/NAME")
+            if not note:
+                raise Refused("no_fix_repo", "without --repo give the reason: --outcome %s --note TEXT" % outcome)
         fix = {"outcome": outcome, "fix_repo": fix_repo or None, "note": note or None}
         what = "outcome %s, fix repo %s" % (outcome, fix_repo or "-")
         if tid in self.st["waiting"]:                                   # the task waits for this fixer: it ends now
@@ -815,7 +843,8 @@ def ask_client(a):
     """result / progress: a request file for the RUNNING client (it holds the connection and signs), then its answer."""
     sd = a.state_dir or die("--state-dir is required")
     if not a.task_id:
-        die("usage: result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT] | progress TASK_ID TEXT")
+        die("usage: result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT] | result TASK_ID "
+            "--outcome fail|blocked|error --note TEXT (no fix repo: say why) | progress TASK_ID TEXT")
     if a.cmd == "progress":
         if not a.text:
             die("usage: progress TASK_ID TEXT (one short line)")
@@ -850,7 +879,8 @@ def main():
     ap.add_argument("task_id", nargs="?", help="result, progress: the task id")
     ap.add_argument("text", nargs="?", help="progress: one short line")
     ap.add_argument("--repo", dest="fix_repo", help="result: the fixer's fix repo: OWNER/NAME or https://HOST/OWNER/NAME "
-                    "(a bare NAME needs --owner or QNX_FIX_OWNER); it travels as https://HOST/OWNER/NAME")
+                    "(a bare NAME needs --owner or QNX_FIX_OWNER); it travels as https://HOST/OWNER/NAME. Required for a pass of a "
+                    "task that waits for its fixer; a fail / blocked / error may leave it out with a --note (the reason)")
     ap.add_argument("--owner", help="result: the owner of a fix repo given as a bare NAME")
     ap.add_argument("--fix-owner", default=os.environ.get("QNX_FIX_OWNER", ""),
                     help="run: the owner a bare fix repo NAME takes (QNX_FIX_OWNER; empty: a bare NAME is refused)")

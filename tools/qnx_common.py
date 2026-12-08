@@ -497,12 +497,13 @@ def core_hash(r):
     return result_hash(r["outcome"], r["steps"], r["findings"])
 
 # ---------- what a fixer (a human or an agent behind a client) adds: the NAME of its fix repo, one short line ----------
-# (apps 1.2.0) Only a name and one line of text travel, never code. A fix repo is named as NAME, OWNER/NAME or
-# https://HOST/OWNER/NAME: no user, password, token, port or query can be written in that form. A note is ONE line
+# (apps 1.2.0) Only a name and one line of text travel, never code. A fixer TYPES a fix repo as NAME, OWNER/NAME or
+# https://HOST/OWNER/NAME (qualify_fix_repo); it TRAVELS only as https://HOST/OWNER/NAME (apps 1.2.1: every receiver
+# requires that form, check_fix_repo): no user, password, token, port or query can be written in it. A note is ONE line
 # of at most NOTE_MAX printable characters, with no URL that carries a user or a password and nothing shaped like a
 # key or a token. Both ride in a result (fix_repo, note) and in a status of the state "progress" (note).
-FIX_REPO_RE = re.compile(r"^(?:https://[A-Za-z0-9][A-Za-z0-9.-]{0,99}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}/"
-                         r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")   # the OWNER is always named (G6)
+FIX_REPO_RE = re.compile(r"^https://[A-Za-z0-9][A-Za-z0-9.-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/"
+                         r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")   # the travelling form: HOST and OWNER always named (G6, N1)
 FIX_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$")
 
 def qualify_fix_repo(s, owner=None, host=None):
@@ -524,9 +525,23 @@ NOTE_MAX = 300
 FIX_FIELDS = ("fix_repo", "note")
 
 def check_fix_repo(s):
+    """(apps 1.2.1) The travelling form only: https://HOST/OWNER/NAME. A bare NAME or OWNER/NAME is refused by every
+    receiver (broker, master); the sender qualifies what its fixer typed first (qualify_fix_repo)."""
     if not isinstance(s, str) or not FIX_REPO_RE.fullmatch(s) or denied_text(s.encode()):
         raise Refused("bad_fix_repo")
     return s
+
+def travel_fix_repo(s, owner=None, host=None):
+    """(apps 1.2.1, GAP-1) A fix repo name KEPT by a client (state.json) -> the form that may travel, or None.
+    A value kept before G6 (a bare NAME, or OWNER/NAME) is qualified as a fixer's input would be (the owner and host
+    the client knows now); one that still does not pass is left out, so one bad kept field never makes the broker
+    refuse a whole status. Never raises."""
+    if not s:
+        return None
+    try:
+        return qualify_fix_repo(s, owner or None, host or None)
+    except Refused:
+        return None
 
 def check_note(s):
     if not isinstance(s, str) or not 1 <= len(s) <= NOTE_MAX or not s.isprintable() or \

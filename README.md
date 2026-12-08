@@ -53,7 +53,7 @@ then `./app.sh keylist send`. For a lab client the master makes a throwaway key 
 | `queue` | the client's own queue |
 | `whoami [KEYFILE]` | PUBLIC key, cid, broker address of a key file |
 | `connect-test [KEYFILE]` | one connection with the key file: PASS when the broker accepts the key |
-| `result TASK_ID --repo OWNER/NAME [--outcome pass\|fail\|blocked\|error] [--note TEXT]` | (1.2.0, a fixer) the signed result of a task that waits for its fixer; for a task that is done already (e.g. passed by the runner) a LATER result that names the fix repo. Exit 0 = acknowledged by the broker (or kept in the outbox), 2 = refused (`bad_fix_repo`, `bad_note`, `unknown_task`, `nothing_new`, `runner_busy`) |
+| `result TASK_ID --repo OWNER/NAME [--outcome pass\|fail\|blocked\|error] [--note TEXT]` | (1.2.0, a fixer) the signed result of a task that waits for its fixer; for a task that is done already (e.g. passed by the runner) a LATER result that names the fix repo. Exit 0 = acknowledged by the broker (or kept in the outbox), 2 = refused (`bad_fix_repo`, `bad_note`, `unknown_task`, `nothing_new`, `runner_busy`, `no_fix_repo`). (1.2.1) The FIRST result of a task by its fixer names the fix repo when it is a pass (`no_fix_repo` otherwise); `--outcome fail|blocked|error` may leave `--repo` out, then `--note` says why |
 | `progress TASK_ID TEXT` | (1.2.0, a fixer) one short line about the work: sent at once and kept as the answer to the master's `ask-progress` |
 
 ### A fixer behind the client (apps 1.2.0)
@@ -64,7 +64,7 @@ offers are answered busy) until the fixer sends `./app.sh result t-... --repo OW
 restart keeps the wait. The fixer reads the task from `$QNX_STATE_DIR/tasks/<id>/files/` (what came over NATS).
 Only a NAME travels, always with its host and owner: `https://HOST/OWNER/NAME` (the fixer types `OWNER/NAME`, the
 host is `QNX_FIX_HOST`, default `github.com`; a bare `NAME` takes `--owner OWNER` or `QNX_FIX_OWNER`, else it is
-refused `bad_fix_repo`; no user, password, port or query), and one
+refused `bad_fix_repo`; no user, password, port or query; 1.2.1: the broker and the master take ONLY the form `https://HOST/OWNER/NAME`, and a fix repo kept by an older client as a bare `NAME` or `OWNER/NAME` is qualified with `QNX_FIX_OWNER` / `QNX_FIX_HOST` or left out of the progress status, never sent to be refused), and one
 line of text (`--note`, at most 300 printable characters, no key-like text): never code. The commands hand the
 request to the RUNNING client (request files in `$QNX_STATE_DIR/requests`), which signs and sends it on its own
 connection. The master asks `ask-progress`: the client answers with a signed status `progress` (phase

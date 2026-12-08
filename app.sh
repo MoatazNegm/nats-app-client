@@ -6,7 +6,8 @@
 #   connect-test [KEYFILE]         one connection with the key file: does the broker accept this key? (PASS / FAIL)
 #   result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT]
 #                                  (a fixer) the signed result of a task that waits for a fixer (a task with FIX.md), or a
-#                                  later result of a task that is done; only the repo NAME and one short line travel
+#                                  later result of a task that is done; only the repo NAME and one short line travel.
+#                                  --repo is required for a pass; a fail|blocked|error may leave it out with --note (why)
 #   progress TASK_ID TEXT          (a fixer) one short line about the work; sent now and the answer to the master's ask-progress
 # The client makes NO key: the key file comes from the user (QNX_KEY_FILE, mode 600, may be read-only).
 # run = foreground (container, service manager): start, keep running (a key that is not listed yet is tried
@@ -16,7 +17,7 @@ need QNX_KEY_FILE QNX_STATE_DIR QNX_CAPS
 APP_ROLE=client
 APP_STATE="$QNX_STATE_DIR"
 APP_LOGS=("$QNX_STATE_DIR/client.log" "$QNX_STATE_DIR/client.out")
-APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] | progress TASK_ID TEXT"
+APP_EXTRA_USAGE="client: queue | whoami [KEYFILE] | connect-test [KEYFILE] | result TASK_ID --repo OWNER/NAME [--outcome O] [--note TEXT] (no --repo: --outcome fail|blocked|error --note TEXT) | progress TASK_ID TEXT"
 role_running() { alive "$QNX_STATE_DIR/client.pid"; }
 role_set_up() { [ -d "$QNX_STATE_DIR" ] && [ -f "$QNX_KEY_FILE" ]; }     # the proof of the connection is the start itself
 . scripts/app-lib.sh
