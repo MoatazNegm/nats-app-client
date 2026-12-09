@@ -10,7 +10,8 @@ check         only prove the connection: key file, pinned authority, key accepte
 queue         show the own queue and what is in progress
 result        (a fixer) the result of a task that waits for a fixer, or a later result of a task that is done:
               result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT]; the running client signs
-              and sends it (only the repo NAME and one short line travel, never code)
+              and sends it (only the repo NAME and one short line travel, never code). Without --outcome the first
+              result is a pass; a later result keeps the outcome the task has (a note alone never makes a pass)
 progress      (a fixer) one short line about the work on a task: progress TASK_ID TEXT; kept by the running client,
               sent at once, and given as the answer when the master asks (ask-progress)
 release-hash  print the sha256 of this client program's release (the user puts it into key files)
@@ -618,7 +619,18 @@ class Client:
                     % (tid, "acknowledged by the broker" if ok else "NOT acknowledged (the master gets it when it asks)")}
         if kind != "result":
             raise Refused("bad_request")
-        outcome, fix_repo, note = req.get("outcome") or "pass", req.get("fix_repo"), req.get("note")
+        outcome, fix_repo, note = req.get("outcome"), req.get("fix_repo"), req.get("note")
+        # (1.2.2, F2) a LATER result (the task is done already) without --outcome keeps the outcome the task has
+        # (the last result this client sent for it): a note or a repo name alone never turns a result into a pass.
+        # The FIRST result of a task without --outcome is a pass, as before (a pass names its fix repo, N2).
+        later = tid in self.st["done"] and tid not in self.st["waiting"] and tid not in self.st["queue"]
+        kept = later and not outcome
+        if kept:
+            outcome = self.st["done"][tid].get("outcome")
+            if outcome not in OUTCOMES:
+                raise Refused("no_outcome", "task %s has no outcome to keep (%s): give --outcome %s"
+                              % (tid, outcome or "-", "|".join(OUTCOMES)))
+        outcome = outcome or "pass"
         if outcome not in OUTCOMES:
             raise Refused("bad_outcome", "one of %s" % ", ".join(OUTCOMES))
         if fix_repo:                                    # (G6) the travelling form names the host and the owner
@@ -633,8 +645,13 @@ class Client:
                 raise Refused("no_fix_repo", "a fixer's pass names its fix repo: --repo OWNER/NAME")
             if not note:
                 raise Refused("no_fix_repo", "without --repo give the reason: --outcome %s --note TEXT" % outcome)
+        if later and not kept and outcome == "pass" and self.st["done"][tid].get("outcome") != "pass" and \
+                not (fix_repo or self.st["done"][tid].get("fix_repo")):
+            # (1.2.2, F2) a later result that TURNS the task into a pass is a fixer's pass: it names its fix repo
+            raise Refused("no_fix_repo", "a later pass of a task that ended %s names its fix repo: --repo OWNER/NAME"
+                          % self.st["done"][tid].get("outcome"))
         fix = {"outcome": outcome, "fix_repo": fix_repo or None, "note": note or None}
-        what = "outcome %s, fix repo %s" % (outcome, fix_repo or "-")
+        what = "outcome %s%s, fix repo %s" % (outcome, " (kept)" if kept else "", fix_repo or "-")
         if tid in self.st["waiting"]:                                   # the task waits for this fixer: it ends now
             self.st["waiting"][tid]["result"] = fix
             self.save()
@@ -664,6 +681,7 @@ class Client:
         d = self.st["done"].setdefault(tid, {"at": now(), "outcome": outcome, "task_expires_at": task["expires_at"]})
         if follow:
             d["followups"] = d.get("followups", 0) + 1
+            d["outcome"] = outcome                                      # (1.2.2) the last result counts, as at the master
         else:
             self.st["tasks"].pop(tid, None)
         if fix_repo:
@@ -844,7 +862,8 @@ def ask_client(a):
     sd = a.state_dir or die("--state-dir is required")
     if not a.task_id:
         die("usage: result TASK_ID --repo OWNER/NAME [--outcome pass|fail|blocked|error] [--note TEXT] | result TASK_ID "
-            "--outcome fail|blocked|error --note TEXT (no fix repo: say why) | progress TASK_ID TEXT")
+            "--outcome fail|blocked|error --note TEXT (no fix repo: say why) | result TASK_ID --note TEXT (a later result: "
+            "keeps the outcome the task has) | progress TASK_ID TEXT")
     if a.cmd == "progress":
         if not a.text:
             die("usage: progress TASK_ID TEXT (one short line)")
@@ -886,7 +905,8 @@ def main():
                     help="run: the owner a bare fix repo NAME takes (QNX_FIX_OWNER; empty: a bare NAME is refused)")
     ap.add_argument("--fix-host", default=os.environ.get("QNX_FIX_HOST", "") or "github.com",
                     help="run: the host of a fix repo given as OWNER/NAME (QNX_FIX_HOST, default github.com)")
-    ap.add_argument("--outcome", default="pass", help="result: pass | fail | blocked | error (default pass)")
+    ap.add_argument("--outcome", default=None, help="result: pass | fail | blocked | error (default: pass for the first "
+                    "result of a task; a later result keeps the outcome the task has)")
     ap.add_argument("--note", help="result: one short line (at most 300 characters)")
     ap.add_argument("--fixer", default="auto", choices=FIXER_MODES,
                     help="which tasks wait for a fixer's result (./app.sh result) instead of the runner: auto = a task "
