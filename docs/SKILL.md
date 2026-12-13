@@ -177,10 +177,38 @@ Order across the three skills (each step is one command; the lab runs all of it 
 | 7 | master | `./tool.sh master_task.py send --task-dir examples/task-sample --copies 2`, `./tool.sh master_task.py list` | both copies done by two different keys; with the default config they wait: `state=judging ... verdict=needs_rerun` |
 | 8 | master | `./tool.sh master_judge.py list`, `./tool.sh master_judge.py accept t-...` (or `reject`) for each | final verdict `accepted` / `rejected`, receipt at the client. (Lab line instead: `QNX_SAMPLE_PASS=0`, restart the service: a quorum is accepted at once) |
 
+## What if my channel is on a shared broker (broker 1.3.0, tenants)
+
+Nothing changes for you. A broker of 1.3.0 can hold several independent channels (tenants), one per master. Your
+broker owner made a tenant for your master's key; your key file (broker address, CA file, master public key) is
+the same as on a broker of its own, and this skill stays tenant-free.
+
+- You see only your own tenant: your master's tasks and notes. Other tenants, their masters and their clients are
+  invisible to you, and you to them.
+- A client key can be in ONE tenant only: the first tenant that listed it keeps it, also after it drops it (only
+  the broker owner can free it). A key that another tenant listed first never connects in your tenant
+  (`./check.sh`: the broker refuses this key), although your master's list holds it.
+- Ask the owner if a client never connects: your master asks the broker owner, who sees why
+  (`./run.sh show refused`, `./run.sh tenant show ID`); a new key file from the user's key tool is the other way out.
+
+## Size rule (1.3.0)
+
+- No message of this client is larger than 96 KiB: `client.py` refuses to send it (`too_large`). A result whose
+  steps and findings would be larger is cut to fit, from the end, and carries the finding `result_cut`; the
+  runner's whole result stays in `tasks/<task_id>/result.json` on this node.
+- An inline task file is at most 50 KiB and comes as ONE chunk (`bad_chunk` otherwise).
+- The bridge never sends a body over 50 KiB: a larger request is answered `413 {"error":"body_too_large"}` and
+  nothing is sent.
+- Files over 50 KiB: use the apps 1.3.0 or send the file through a task repo. A task that names a files repo
+  (`files_repo`, made by the master APP 1.3.0) is not fetched by this skill: it ends `blocked` with the finding
+  `files_fetch_failed` (`client.log`: `files repo not taken ... use the client app 1.3.0`).
+
 ## Troubleshooting (symptom -> command -> fix)
 
 | Symptom | Look with | Fix |
 |---|---|---|
+| (1.3.0) a task ends `blocked` with `files_fetch_failed` | `grep 'files repo not taken' $QNX_STATE_DIR/client.log` | the task names a files repo (a task file over 50 KiB, sent by the master APP 1.3.0); this skill does not fetch files repos. Files over 50 KiB: use the apps 1.3.0 or send the file through a task repo |
+| (1.3.0, shared broker) this client never connects (`./check.sh`: the broker refuses this key) though the master says the key is listed | `./check.sh` | its key is probably held by another tenant of the broker (a key is in one tenant only): ask the owner (via your master: the broker owner sees why), or get a new key file from the user's key tool |
 | the runner gets `400 {"error":"bad_request"}` from `$QNX_BRIDGE_URL` | the request line the runner sends (`GET /path HTTP/1.1`) | the target must begin with `/` (send `GET /admin`, not `GET 80/admin` or `GET http://host/admin`), the method must be one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, a header value must hold no line break; nothing was sent to the application |
 | `REFUSED: the capability 'repo' ... needs git on this node` at `./run.sh start` | `command -v git` | install `git`, or take `repo` out of `QNX_CAPS` (the client then gets no task with code) |
 | the client is idle and another client got the task | `grep offer $QNX_STATE_DIR/client.log` | meant so: the broker offers a task to all capable clients at once and the FIRST `ready` gets it (two that answer together take turns); `offer withdrawn` = another client got it |
@@ -308,7 +336,7 @@ python3 tools/client.py run --key-file /home/qnx/lab-keys/x/clients/a.json --sta
 | answering the offer (18.5) | `on_down` (`offer`, `grant`, `withdraw`), `take_offer`, `take_grant`, `offer_withdrawn` | signed answer `{re: <offer id>, task_id, ready, busy, queued}`: `ready` only when nothing runs, the own queue is empty and no other offer is in hand; `busy` is true while a task is in progress; `queued` is the length of the own queue. `grant` (`by: ready` or `round_robin`) is answered `{ok: true}`, then the task comes; a round robin grant to a busy client ends in the own queue. `withdraw` frees the client for the next offer. The old busy question of a broker before the offers is still answered |
 | a task with code (temp git repos; only names travel) | `fetch_repo`, `publish_result`, `git`, `qnx_common.publish_repo` | checks that the repo's URL begins with an allowed prefix (`--repo-allow`), fetches the branch the signed task names and checks out exactly its commit `base` as `tasks/<task_id>/repo` (git without the node's configuration, hooks or prompts; plain transports only), runs the runner with `QNX_REPO_DIR`; then everything changed against that commit (committed or not, new files too; files a `.gitignore` of the slice ignores are left out and named in the log) becomes ONE commit on the task's commit (the runner's own commits and their messages do not travel); every changed path is scanned BEFORE anything is published (`qnx_common.scan_change`: the deny list by name, a text that looks like a key or a token, links; one hit -> nothing is published, `secret_in_result` / `link_in_result`); then it is the branch `result` of a NEW temp repo of this client (`--result-root`, or the node's `--publish-cmd` for its git host), named in the result as `repo {url, ref, head}`. The clone is removed when the task ends. The runner is started with a minimal environment (`--runner-env`) |
 | taking a task, checking its signature, its own queue | `take_task`, `worker` | checks the master's signature and the expiry, the manifest, the sha256 and size of every file; a known task id is answered with its state and never runs twice; answers `started` (idle) or `queued` with the place; the answer is the signed envelope `task_answer` with exactly `{re, task_id, state, place, reason}`: `place` a whole number (0, or the place in the queue), `reason` empty or, in a refusal, ONE refusal code (`bad_task`, `bad_signature`, `expired`, `missing_file`, `bad_file_hash`, ...); the dispatcher takes no other kind of answer (a text as `place`, a sentence or a URL as `reason`: `bad_reply`, the answer counts as not given and the client is taken off the register until its next announce), so a changed client program must keep to this; queue on disk, first in first out, one in progress |
-| the bridge to the session instance | `bridge`, `run_task` | for a `k1` task: waits for the master's signed session note, then offers HTTP on 127.0.0.1 (random port, only while the task runs); each request travels as a signed envelope on `qnx.c.<cid>.sess.<task_id>` and the instance's reply comes back on the client's own reply prefix. A request target that does not begin with `/` (or begins with `//`), for example `GET 80/admin` or `GET http://host/x`, is answered `400 {"error":"bad_request"}` by the bridge itself and nothing is sent; a refusal code of the instance comes back as `{"error":"<code>"}` (400 for `bad_request`: the method is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, or a header value holds a line break; 502 for any other). A 3xx of the application comes back as it came with its `location` (the instance never follows a redirect). Of the answer's headers only `content-type`, `location` and `set-cookie` are written, one `set-cookie:` line per cookie (at most 20, each value checked: no CR/LF or control character, ASCII, at most 4096 characters), so a cookie login works through the bridge |
+| the bridge to the session instance | `bridge`, `run_task` | for a `k1` task: waits for the master's signed session note, then offers HTTP on 127.0.0.1 (random port, only while the task runs); each request travels as a signed envelope on `qnx.c.<cid>.sess.<task_id>` and the instance's reply comes back on the client's own reply prefix. A request target that does not begin with `/` (or begins with `//`), for example `GET 80/admin` or `GET http://host/x`, is answered `400 {"error":"bad_request"}` by the bridge itself and nothing is sent; a refusal code of the instance comes back as `{"error":"<code>"}` (413 `body_too_large` for a body over 50 KiB, by the bridge itself or by the instance; 400 for `bad_request`: the method is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, or a header value holds a line break; 502 for any other). A 3xx of the application comes back as it came with its `location` (the instance never follows a redirect). Of the answer's headers only `content-type`, `location` and `set-cookie` are written, one `set-cookie:` line per cookie (at most 20, each value checked: no CR/LF or control character, ASCII, at most 4096 characters), so a cookie login works through the bridge |
 | signed results | `run_task`, `flush_outbox` | `Result {task_id, task_hash, outcome, steps[], findings[], result_hash}`, coded fields only, in a signed envelope; kept in the outbox until the broker acknowledges it; every retry is a new envelope. The master's signed receipt is stored in `receipts/<task_id>.json`; the first receipt with a real verdict is never replaced by a later `not_open` note or by another verdict (`take_notice`, `judged`) |
 | announcing again with `holding` after a reconnect | `reco` callback, `holding` | after every reconnect the client announces at once; `holding` lists the task in progress and the queued ones; after a restart a task that was cut off runs again first |
 
@@ -412,6 +440,8 @@ a real host and never with a real token. Another git host: write your own comman
 | task without a valid master signature, expired, malformed, file hash wrong | signed answer `refused` with the code (`bad_signature`, `expired`, `bad_task`, `missing_file`, `bad_file_hash`); the task never runs |
 | note without a valid master signature, for another cid, or replayed | answered `{"ok": false, "code": ...}` (`bad_signature`, `not_for_me`, `replay_nonce`); nothing is stored |
 | no session note within `--session-wait` | result `blocked` with finding `no_session` |
+| (1.3.0) a task that names a files repo (`files_repo`: task files over 50 KiB, from the master APP 1.3.0) | the runner is NOT started; result `blocked` with finding `files_fetch_failed`; use the client app 1.3.0 for such tasks, or have the master send the file through a task repo |
+| (1.3.0) a message of this client would be larger than 96 KiB | not sent (`too_large`); a result is cut to fit instead (finding `result_cut`, the whole result stays in `tasks/<task_id>/result.json`) |
 | result not acknowledged (broker or dispatcher away) | stays in the outbox, sent again as a new envelope after the next announce |
 | the master's answer to a second try of a result | the master counts the FIRST result; it sends its stored receipt again (same verdict) and no `rejected` one. The client renews `receipts/<task>.json` when the verdict is the same |
 | a later receipt with ANOTHER verdict, or one that only says `not_open` / `not_assigned` / `task_hash_mismatch`, for a task that has a receipt with a real verdict | the stored receipt stays (it is the contributor's proof, 11.8); the later note is appended, signed, to `receipts/<task>.later.jsonl`; `client.log` names both. The note is still answered `{ok: true}` |
@@ -487,7 +517,7 @@ cd nats-role-client
 ```
 
 The sheets use the lab harness of the broker skill and the master skill's tools (`QNX_SKILLS` names the
-directory that holds the three skills side by side). At least 5 sheets per tool feature (C1 to C15: 130 sheets; C10 = the
+directory that holds the three skills side by side). At least 5 sheets per tool feature (C1 to C16: 135 sheets; C10 = the
 offer answers, the grant and the own queue, C11 = a task with code: clone the task's temp repo, return the work
 in the client's own temp repo, C12 = files of the runner that a `.gitignore` of the slice ignores, C13 = the
 scan of the runner's change before the result repo is published, one commit only, the runner's minimal

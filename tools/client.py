@@ -15,6 +15,16 @@ result        (a fixer) the result of a task that waits for a fixer, or a later 
 progress      (a fixer) one short line about the work on a task: progress TASK_ID TEXT; kept by the running client,
               sent at once, and given as the answer when the master asks (ask-progress)
 release-hash  print the sha256 of this client program's release (the user puts it into key files)
+(1.3.0, the size rule) A task file larger than 50 KiB does not come through the broker: the signed task names a files
+repo (files_repo {url, ref, files}); the client fetches it like a task's temp repo (the same allow list, git without
+any credential), checks every file's size and sha256, puts the files beside the inline task files (tasks/<id>/files)
+and tells the master with the signed status files_received (the master then deletes the files repo). A mismatch: the
+task ends blocked, code files_fetch_failed, nothing of the files repo is used. No message of this client is larger
+than MSG_MAX (96 KiB): a result whose steps and findings would make it larger is cut to fit, from the end, and carries
+the finding result_cut (the runner's whole result stays in tasks/<id>/result.json on this node). When the master
+has fetched this client's result repo it sends the notice repo_received: the client then deletes that repo (here,
+and on its git host with --unpublish-cmd). The session bridge never sends a body larger than 50 KiB: it answers 413
+body_too_large instead.
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
 import argparse, asyncio, glob, hashlib, json, os, re, secrets, shlex, shutil, signal, sys, time, traceback
@@ -25,7 +35,8 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         answer_headers, b64e, b64d, single_instance, write_pid, HEX64_RE, CODE_RE,
                         allow_list, git_env, publish_repo, url_allowed,
                         deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT,
-                        check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo)
+                        check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo,
+                        INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
 
 CLIENT_VERSION = "qnxc-1.0"
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -135,7 +146,8 @@ class Client:
                                                pid=os.getpid(), written=int(time.time())))
 
     def sealed(self, kind, data, task_id="", expires_at=None):
-        return canon(seal(self.key, kind, data, self.seq, task_id=task_id, expires_at=expires_at))
+        """A NEW signed envelope, encoded. (1.3.0) Never larger than MSG_MAX: Refused too_large, nothing is sent."""
+        return check_msg_size(canon(seal(self.key, kind, data, self.seq, task_id=task_id, expires_at=expires_at)))
 
     def holding(self):
         return ([self.st["running"]] if self.st["running"] else []) + list(self.st["queue"])
@@ -370,6 +382,12 @@ class Client:
                 raise Refused("bad_notice")
             self.log("progress asked by the master for", tid)
             asyncio.ensure_future(self.send_progress(tid, q))
+        elif typ == "repo_received":                                        # (1.3.0) the master has this client's
+            rr = self.st.setdefault("result_repos", {}).pop(tid, None)      # result repo: it may go now
+            if rr:
+                asyncio.ensure_future(self.drop_result_repo(tid, rr))
+            else:
+                self.log("repo_received for", tid, ": this client holds no result repo of it (removed already)")
         elif typ == "withdraw":
             if tid in self.st["queue"]:
                 self.st["queue"].remove(tid)
@@ -415,6 +433,14 @@ class Client:
         env.update(QNX_TASK_ID=tid, QNX_TASK_DIR=self.p("tasks", tid))       # a minimal environment, see RUNNER_ENV
         server, res = None, None
         bref, repo, patch, ran = task.get("repo"), None, None, False
+        if task.get("files_repo") and tid not in self.cancelled and res is None:   # (1.3.0) the task's large files
+            try:
+                await self.fetch_files(tid, task["files_repo"])
+                await self.files_received(tid, task)
+            except Exception as e:
+                self.log("files repo not taken", tid, getattr(e, "code", type(e).__name__),
+                         str(getattr(e, "detail", "") or e)[:200])
+                res = ("blocked", [], [{"code": "files_fetch_failed"}])
         if "k1" in task["needs"]:                                           # black-box task: wait for the session note
             t0 = time.time()
             while tid not in self.st["sessions"] and time.time() - t0 < self.a.session_wait and tid not in self.cancelled:
@@ -476,8 +502,8 @@ class Client:
             self.st["done"][tid] = {"at": now(), "outcome": "withdrawn"}
             return
         try:
-            result = make_result(tid, task["task_hash"], *res, repo=patch,  # coded fields only, or refused here
-                                 fix_repo=(fix or {}).get("fix_repo"), note=(fix or {}).get("note"))
+            result = fit_result(tid, task["task_hash"], *res, repo=patch,   # coded fields only, or refused here;
+                                fix_repo=(fix or {}).get("fix_repo"), note=(fix or {}).get("note"))   # cut to MSG_MAX
         except Refused:
             result = make_result(tid, task["task_hash"], "error", [], [{"code": "result_not_coded"}])
         self.st["outbox"][tid] = result
@@ -493,7 +519,8 @@ class Client:
         """auto (default): a task that carries a FIX.md (in its files, or at the top of its temp git repo) waits for
         a fixer; all: every task; off: none (the runner)."""
         mode = self.a.fixer
-        return mode == "all" or (mode == "auto" and (any(f.get("name") == "FIX.md" for f in task.get("files", []))
+        names = [f.get("name") for f in task.get("files", []) + (task.get("files_repo") or {}).get("files", [])]
+        return mode == "all" or (mode == "auto" and ("FIX.md" in names
                                                      or bool(repo and os.path.isfile(os.path.join(repo, "FIX.md")))))
 
     async def wait_fixer(self, tid):
@@ -733,6 +760,93 @@ class Client:
         self.log("repo", tid, "cloned at", b["base"][:12])
         return repo
 
+    async def fetch_files(self, tid, fr):
+        """(1.3.0) The task's files repo (files_repo {url, ref, files}, named in the signed task): fetched like a task's
+        temp repo (the allow list --repo-allow, git without the node's configuration or any credential, plain
+        transports only) into a throwaway bare repository; every named file is read from the top of the branch, its
+        size and sha256 checked against the signed task and only then written to tasks/<id>/files/NAME, beside the
+        inline task files. Any mismatch: Refused files_fetch_failed, nothing of the files repo stays. The throwaway
+        repository is removed in every case."""
+        if not url_allowed(fr["url"], self.repo_allow):
+            raise Refused("files_fetch_failed", "the files repo is not under an allowed prefix (QNX_REPO_ALLOW)")
+        td = self.p("tasks", tid)
+        work, placed = os.path.join(td, "files-repo.git"), []
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            await self.git(td, "init", "-q", "--bare", work)
+            try:
+                await self.git(work, "fetch", "-q", "--no-tags", fr["url"], "+refs/heads/%s:refs/qnx/files" % fr["ref"])
+            except Refused as r:
+                raise Refused("files_fetch_failed", r.detail)
+            for f in fr["files"]:
+                obj = "refs/qnx/files:" + f["name"]
+                try:
+                    kind = (await self.git(work, "cat-file", "-t", obj)).strip()
+                    size = int((await self.git(work, "cat-file", "-s", obj)).strip())
+                except (Refused, ValueError):
+                    raise Refused("files_fetch_failed", "%s is not in the files repo" % f["name"])
+                if kind != "blob" or size != f["bytes"]:
+                    raise Refused("files_fetch_failed", "%s: not the size the signed task names" % f["name"])
+                b = await self.git(work, "cat-file", "blob", obj, binary=True)
+                if len(b) != f["bytes"] or sha256hex(b) != f["sha256"]:
+                    raise Refused("files_fetch_failed", "%s: not the sha256 the signed task names" % f["name"])
+                dst = os.path.join(td, "files", f["name"])
+                if os.path.lexists(dst):                                   # a run again after a restart: the same file
+                    with open(dst, "rb") as fh:
+                        if os.path.islink(dst) or sha256hex(fh.read()) != f["sha256"]:
+                            raise Refused("files_fetch_failed", "%s is there already with other content" % f["name"])
+                    continue
+                with open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+                    fh.write(b)
+                placed.append(dst)
+        except BaseException:
+            for p in placed:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self.log("files repo of", tid, "taken:", len(fr["files"]), "file(s), every size and sha256 as the signed task names")
+
+    async def files_received(self, tid, task, tries=3):
+        """(1.3.0) The signed status files_received: the master may delete the files repo. Tried a few times; the
+        master also deletes it when this client's result comes."""
+        state = "files_received"
+        assert state in STATUS_STATES
+        for i in range(tries):
+            try:
+                res = loads((await self.nc.request(S.up(self.cid, "status"), self.sealed("status", {
+                    "task_id": tid, "state": state}, task_id=tid, expires_at=result_expiry(task["expires_at"])),
+                    timeout=5)).data)
+                if res.get("ok"):
+                    self.log("files_received of", tid, "sent")
+                    return True
+                self.log("files_received of", tid, "refused by the broker:", res.get("code"))
+                return False
+            except Exception as e:
+                self.log("files_received of", tid, "not acknowledged", type(e).__name__)
+            await asyncio.sleep(2)
+        return False
+
+    async def drop_result_repo(self, tid, rr):
+        """(1.3.0) The master has this client's result repo of task tid (notice repo_received): the local bare repo
+        goes, and the repo on the git host too when it was published there and --unpublish-cmd is set."""
+        bare, local = rr.get("bare") or "", False
+        if re.match(r"^r-[0-9a-f]{32}$", rr.get("name", "")) and bare == os.path.join(self.result_root, rr["name"] + ".git") \
+                and os.path.isdir(bare):
+            shutil.rmtree(bare, ignore_errors=True)
+            local = True
+        host = "not published there"
+        if rr.get("host"):
+            host = await asyncio.get_event_loop().run_in_executor(None, unpublish_repo, self.a.unpublish_cmd,
+                                                                  rr.get("name", ""), rr.get("url", ""))
+        self.save()
+        self.log("result repo of", tid, rr.get("name"), "removed after the master confirmed (repo_received): local",
+                 "removed" if local else "gone already", "/ git host:", host,
+                 "" if not rr.get("host") or host == "removed" else "(NOTE: still PUBLIC there: remove it by hand)")
+
     async def publish_result(self, tid, b, repo):
         """Everything the runner changed against the task's commit (committed or not, new files too) becomes ONE
         commit on the task's commit, the branch `result` of this client's OWN new temp repo (public; made with
@@ -777,6 +891,9 @@ class Client:
         name = "r-" + secrets.token_hex(16)
         url, _bare = await asyncio.get_event_loop().run_in_executor(None, lambda: publish_repo(
             repo, name, "result", self.result_root, self.a.result_url_base, self.a.publish_cmd))
+        # (1.3.0) kept until the master says it has it (notice repo_received): then this repo is deleted
+        self.st.setdefault("result_repos", {})[tid] = {"name": name, "bare": _bare, "url": url,
+                                                       "host": bool(self.a.publish_cmd), "at": now()}
         self.log("result repo", tid, name, "made after the scan (no path of the deny list, no text that looks like a key "
                  "or a token, no link):", len(diff), "bytes of change, commit", head[:12])
         return {"url": url, "ref": "result", "head": head}
@@ -818,8 +935,8 @@ class Client:
                 raise Refused("bad_request")                           # refused here, nothing is sent
             hdr = dict((k.strip().lower(), v.strip()) for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l))
             n = int(hdr.get("content-length", "0"))
-            if n > 512 * 1024:
-                raise Refused("too_large")
+            if n > INLINE_MAX:                                        # (1.3.0) never a body above the size rule
+                raise Refused("body_too_large")
             body = await reader.readexactly(n) if n else b""
             rid = sha256hex(os.urandom(16))[:16]
             req = {"request_id": rid, "data": {"method": method, "path": path,
@@ -838,13 +955,35 @@ class Client:
             extra += "".join("set-cookie: %s\r\n" % v for v in ah.get("set-cookie", []))   # one line per cookie
         except Exception as e:
             code = getattr(e, "code", type(e).__name__)
-            out, status, extra = canon({"error": code}), 400 if code == "bad_request" else 502, "content-type: application/json\r\n"
+            out, status, extra = canon({"error": code}), {"bad_request": 400, "body_too_large": 413}.get(code, 502), \
+                "content-type: application/json\r\n"
         writer.write(("HTTP/1.1 %d X\r\ncontent-length: %d\r\nconnection: close\r\n%s\r\n" % (status, len(out), extra)).encode() + out)
         try:
             await writer.drain()
         finally:
             writer.close()
 
+
+def fit_result(tid, th, outcome, steps, findings, repo=None, fix_repo=None, note=None):
+    """(1.3.0) make_result, cut to fit the size rule: a result whose signed envelope would be larger than MSG_MAX
+    loses findings, then steps, from the end, and gets the finding result_cut (the runner's whole result stays in
+    tasks/<id>/result.json on this node). The simplest safe way: a result repo is published BEFORE the result is
+    made, so nothing is added to it; the cut is the same for every client with the same result."""
+    r = make_result(tid, th, outcome, steps, findings, repo=repo, fix_repo=fix_repo, note=note)
+    room = MSG_MAX - 2048                                         # the envelope around the result (sig, hashes, ids)
+    if len(canon(r)) <= room:
+        return r
+    steps, findings = list(steps or []), list(findings or [])
+    cut = {"code": "result_cut"}
+    size = len(canon(r)) + len(canon(cut)) + 1
+    while size > room and (findings or steps):
+        x = findings.pop() if findings else steps.pop()
+        size -= len(canon(x)) + 1
+    r = make_result(tid, th, outcome, steps, findings + [cut], repo=repo, fix_repo=fix_repo, note=note)
+    while len(canon(r)) > room and (findings or steps):          # (the estimate above is close; this makes sure)
+        findings.pop() if findings else steps.pop()
+        r = make_result(tid, th, outcome, steps, findings + [cut], repo=repo, fix_repo=fix_repo, note=note)
+    return r
 
 async def check(a):
     kf, key = load_key_file(a.key_file, not a.no_release_check)
@@ -934,6 +1073,9 @@ def main():
     ap.add_argument("--publish-cmd", default="", help="the script that makes the PUBLIC repo on this node's git host (examples/publish-github.sh or your own): "
                                                       "CMD NAME BARE_REPO_PATH, prints the clone URL as its last line")
     ap.add_argument("--result-keep-days", type=float, default=7.0, help="days a local result repo is kept")
+    ap.add_argument("--unpublish-cmd", default=os.environ.get("QNX_UNPUBLISH_CMD", ""),
+                    help="the script that removes a result repo from this node's git host once the master has it "
+                         "(notice repo_received): CMD NAME URL (examples/unpublish-github.sh or your own; QNX_UNPUBLISH_CMD)")
     ap.add_argument("--terms-file", help="the terms text; its sha256 is announced (acceptance, 18.3)")
     ap.add_argument("--no-release-check", action="store_true", help="lab only: skip the release sha256 check")
     a = ap.parse_args()

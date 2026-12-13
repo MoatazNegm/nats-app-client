@@ -4,10 +4,11 @@
 # A ready unpublish command (the same file in the master and in the client skill): removes the temp
 # repository NAME, whose clone URL is URL, from GitHub (or from a host with the same REST API).
 # Master: set QNX_UNPUBLISH_CMD to this script; `master_repo.py rm --repo-id r-...` then runs it as
-# `CMD NAME URL`. Client: run it by hand for a result repo that is not needed any more
-# (the URL is in the result; `grep 'result repo' client.log` names the repo).
+# `CMD NAME URL`, and (1.3.0) the master service runs it for a files repo (f-...) once the client confirmed it
+# got the files (or the task was withdrawn, refused or expired). Client (1.3.0): set QNX_UNPUBLISH_CMD to this
+# script; the client runs it for its result repo once the master says it has fetched it (notice repo_received).
 #
-# It removes ONLY a temp repo: NAME must be `r-` and 32 hex characters, and URL must be exactly
+# It removes ONLY a temp repo: NAME must be `r-` or `f-` and 32 hex characters, and URL must be exactly
 # <QNX_GIT_BASE>/<owner>/<NAME>.git. Nothing else can be removed with it.
 #
 # Settings (config.env): QNX_GIT_TOKEN_FILE (REQUIRED: plain file of this user, mode 600; the token must
@@ -26,7 +27,7 @@ NAME="$1"; URL="$2"
 API="${QNX_GIT_API:-https://api.github.com}"; API="${API%/}"
 BASE="${QNX_GIT_BASE:-https://github.com}"; BASE="${BASE%/}"
 TF="${QNX_GIT_TOKEN_FILE:-}"
-[[ "$NAME" =~ ^r-[0-9a-f]{32}$ ]] || die "NAME is not a temp repo name (r- and 32 hex characters): nothing is removed"
+[[ "$NAME" =~ ^[rf]-[0-9a-f]{32}$ ]] || die "NAME is not a temp repo name (r- or f- and 32 hex characters): nothing is removed"
 case "$URL" in
   "$BASE"/*/"$NAME".git) OWNER="${URL#"$BASE"/}"; OWNER="${OWNER%/"$NAME".git}" ;;
   *) die "URL is not $BASE/<owner>/$NAME.git: nothing is removed" ;;

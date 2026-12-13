@@ -94,8 +94,11 @@ broker passes on against the key in its OWN list.
   task with code only, `repo {url, ref, base, bytes}`: the NAME of the master's temp git repo, its branch, the
   commit the work starts from and the size of the slice (section 9; such a task must need the tag `repo`).
   `task_hash` = sha256 over name, description, needs, the files' hashes, the instance image hash and, when
-  there is one, the repo's url, ref and base.
-- `Chunk {task_id, name, i, n, b64}`: 256 KB raw per chunk; the file is checked against the signed manifest.
+  there is one, the repo's url, ref and base; (1.3.0) a task may also hold `files_repo {url, ref, files[]}`
+  (section 11), whose ref and every file's name, sha256 and size are part of `task_hash` too (not its
+  per-send url, so two sends of the same task keep one hash).
+- `Chunk {task_id, name, i, n, b64}`: (1.3.0) exactly ONE chunk per file (`i: 0, n: 1`), at most 50 KiB raw;
+  the file is checked against the signed manifest. A larger file goes by a files repo (section 11).
 - `Announce {capabilities[], client_version, holding[], terms_sha256}`: tags only (`^[a-z0-9][a-z0-9.]{0,31}$`).
 - `Result {task_id, task_hash, outcome: pass|fail|blocked|error, steps[{n, r}], findings[{code, step, sev}],
   result_hash}`: every string is a code (`^[A-Za-z0-9_.:-]{1,64}$`); `result_hash` = sha256 over outcome,
@@ -250,3 +253,47 @@ with code: `repo_url_not_allowed`, `repo_fetch_failed`, `repo_base_mismatch`, `g
 `publish_failed`, `result_repo_failed`, `secret_in_result`, `link_in_result` (the client's own scan before it
 publishes: nothing was published). Refusals of the master's `patch`: `result_url_not_allowed`,
 `result_fetch_failed`, `result_head_mismatch`, `result_not_on_base`, `slice_changed`, `patch_too_big`.
+
+## 10. Tenants and accounts (broker 1.3.0)
+
+A broker may hold several tenants: independent channels, each with its own NATS account, its own master (public
+key fixed when the broker owner made the tenant), its own key list and its own dispatcher. Masters and clients
+are tenant-free: they see the subjects and permissions of section 3 inside their own account and nothing else.
+There are NO imports and NO exports between accounts, so the same subject name in two accounts is two separate
+subjects; a subscription never crosses an account (`>` is refused by the permissions anyway).
+
+| Account | User | May publish | May subscribe |
+|---|---|---|---|
+| `QNX` (tenant #1 `default`, the install of 1.2.x) | its master (fixed at set-up) | `qnx.m.>` | `qnx.b.>`, `_INBOX.m.>` |
+| `QNX` | its dispatcher | `qnx.b.>`, `qnx.c.*.down.>`, `_INBOX.>` | `qnx.m.>`, `qnx.c.*.up.>`, `_INBOX.d.>` |
+| `QNX` | each client / session instance of ITS key list | as in section 3 | as in section 3 |
+| `QNX-<id>` (every other tenant) | its master (fixed by `tenant add --master-pub`) | `qnx.m.>` | `qnx.b.>`, `_INBOX.m.>` |
+| `QNX-<id>` | its dispatcher (seed `tenant-keys/<id>.seed` on the broker) | `qnx.b.>`, `qnx.c.*.down.>`, `_INBOX.>` | `qnx.m.>`, `qnx.c.*.up.>`, `_INBOX.d.>` |
+| `QNX-<id>` | each client / session instance of ITS key list | as in section 3 | as in section 3 |
+| `SYS` (system account) | the broker's event reader alone (one key for the whole broker) | `$SYS.REQ.SERVER.PING`, `$SYS.REQ.SERVER.PING.CONNZ`, `$SYS.REQ.SERVER.*.KICK` | `$SYS.ACCOUNT.<account>.CONNECT` and `.DISCONNECT` for every tenant's account, `$SYS.SERVER.*.CLIENT.AUTH.ERR`, `_INBOX.s.>` |
+
+- A client key is in ONE account only: the tenant that listed it first keeps it, also after it drops the key (and a
+  removed tenant's keys are kept for it). Another tenant's list that names the key is applied without it (no word
+  to its master), whatever lists follow; only the broker owner frees a key (`tenant release`).
+- Each dispatcher reads the connect and disconnect events of its own account only. A refused connection
+  (`AUTH.ERR`) counts to ONE tenant: the tenant whose master key it is, or the tenant that holds or held the key; a
+  key no tenant ever listed counts to tenant #1 (as in 1.2.x, whatever the number of tenants). That tenant's
+  dispatcher writes it to its `refused` record and sends the event `refused` (at most 100 open at a time). A
+  dispatcher's, the event reader's or a removed tenant's key counts to nobody: the broker owner's log
+  `refused-owner.jsonl` alone.
+- A key list that cannot get the broker's configuration lock within 6 s (under the master's 10 s request time) is answered `{ok: false, code: busy}`:
+  not applied; the master sends it again.
+
+## 11. The size rule (1.3.0)
+
+| Limit | Where | Over it |
+|---|---|---|
+| 128 KiB a message | the server (`max_payload: 128KB`) | `Maximum Payload Violation`, the connection is closed |
+| 96 KiB a message (`MSG_MAX`) | every master and client message the broker takes; a 1.3.0 master and client before they send | `{ok: false, code: too_large}` (a client's also as event `client.refused_message`); the sender of 1.3.0 refuses to send (`too_large`) |
+| 50 KiB an inline task file (`INLINE_MAX`), ONE chunk `i: 0, n: 1` | `Task.files`, `Chunk` | `bad_task`, `bad_chunk`; the master refuses to send it (`too_large`) |
+| larger task files | `Task.files_repo {url, ref, files[{name, sha256, bytes}]}`: the NAME of a temp git repo with those files (tag `repo` needed; names end `.md`, `.json` or `.txt`; at most 32 MiB a file, 64 files in all; no name both inline and in the repo); part of `task_hash` (branch and every file's name, sha256 and size; not its per-send URL) | `bad_files_repo`, `bad_repo_url`, `bad_task` |
+
+The master app makes ONE files repo per send (`f-<hex32>`, branch `files`) and deletes it once the granted client
+sent the status `files_received` (also on withdraw, refusal or expiry, and a sweep each 60 s). The client app
+fetches it, checks every file's sha256 and size, then sends `files_received`; a fetch or check that fails ends the
+task `blocked` with the finding `files_fetch_failed`. (The skills never make or fetch a files repo.)

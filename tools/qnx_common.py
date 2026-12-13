@@ -9,6 +9,10 @@ printed or logged by this module.
 """
 import base64, fcntl, fnmatch, hashlib, json, logging, os, re, secrets, ssl, stat, sys, time
 
+# (1.3.0) every QNX tool makes its files at most rw-r--r-- (dirs rwxr-xr-x), also when it is started with umask 0
+# (docker exec): only the bits for others and the group to write are added, a stricter umask stays
+os.umask(os.umask(0o022) | 0o022)
+
 # Python 3.11+ logs a harmless asyncio warning on every TLS connection that ends ("returning true from
 # eof_received() has no effect when using ssl"); it would land in the middle of the PASS/FAIL lines. (app)
 logging.getLogger("asyncio").setLevel(logging.ERROR)
@@ -27,7 +31,24 @@ except ValueError:
 RESULT_TTL = 7 * 86400    # a result or a status lives as long as its task and at least this long: the broker
                           # keeps it for a master that is away (18.6 step 7). A reuse is stopped by the master's
                           # replay guard (it keeps the nonce that long) and by its "task still open" check.
-CHUNK = 256 * 1024        # raw bytes per file chunk (fits max_payload 1MB after base64)
+# ---------- the size rule (apps 1.3.0) ----------
+# No message of a master or a client carries more than INLINE_MAX bytes of file content, and none is larger than
+# MSG_MAX bytes as it is sent (the broker refuses a bigger one; the server's max_payload is 128 KiB). A task file
+# larger than INLINE_MAX never travels through the broker: the master puts every such file of a task into ONE
+# temp git repo (the "files repo", named in the signed task as files_repo) and the client fetches it from there.
+INLINE_MAX = 50 * 1024    # the most file content any one message may carry (bytes)
+MSG_MAX = 96 * 1024       # the largest encoded message a master or a client may send (bytes)
+CHUNK = INLINE_MAX        # raw bytes per file chunk: an inline task file travels in exactly ONE chunk
+CHUNK_B64_MAX = -(-CHUNK * 4 // 3)   # the longest b64 text of one chunk (b64e: no padding)
+TASK_FILE_EXT = (".md", ".json", ".txt")   # the task text a master sends (inline or in a files repo)
+TASK_FILES_MAX = 64       # files of one task, inline and in its files repo together
+FILE_MAX = 32 * 1024 * 1024                # the largest task file (bytes)
+# a client's status: its `state` is one of these short codes (the other fields are codes too, see check_status)
+#   started         the task is being worked on (the master may start a session for a k1 task)
+#   progress        the fixer's or the automatic progress line (apps 1.2.0)
+#   files_received  (1.3.0) the client fetched the task's files repo and every file matched its size and sha256:
+#                   the master may delete the files repo
+STATUS_STATES = ("started", "progress", "files_received")
 VOCAB = ["k1", "ui", "api", "lang.ar", "lang.en", "repo"]   # capability tags fixed by the master skill
                                                           # (repo: can take a task with a temp git repo; needs git)
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9.]{0,31}$")
@@ -226,7 +247,12 @@ class Locked:
     def __init__(self, path):
         self.p = path + ".lock"
     def __enter__(self):
-        self.f = open(self.p, "w")
+        # (1.3.0) the lock file is the tool user's alone (0600), also one an older version left 0644 or 0666
+        self.f = os.fdopen(os.open(self.p, os.O_WRONLY | os.O_CREAT, 0o600), "w")
+        try:
+            os.fchmod(self.f.fileno(), 0o600)
+        except OSError:
+            pass
         fcntl.flock(self.f, fcntl.LOCK_EX)
         return self
     def __exit__(self, *a):
@@ -605,23 +631,53 @@ def check_result(r):
 
 
 # ---------- tasks ----------
-def task_hash(name, description, needs, files, image_sha256="", repo=None):
+def task_hash(name, description, needs, files, image_sha256="", repo=None, files_repo=None):
     d = {"name": name, "description": description, "needs": sorted(needs),
          "files": sorted([[f["name"], f["sha256"], f["bytes"]] for f in files]), "image": image_sha256}
     if repo:                        # a task with code: its temp repo (name, branch, commit) is part of what the task is
         d["repo"] = [repo["url"], repo["ref"], repo["base"]]
+    if files_repo:                  # (1.3.0) the files repo (name, branch, and every file's name, sha256 and size)
+        d["files_repo"] = [files_repo["url"], files_repo["ref"],
+                           sorted([[f["name"], f["sha256"], f["bytes"]] for f in files_repo["files"]])]
     return sha256hex(canon(d))
+
+def check_files_repo(fr):
+    """(apps 1.3.0) Task: files_repo {url, ref, files[{name, sha256, bytes}]}: the temp git repo with the task files
+    larger than INLINE_MAX (the files at the top of the branch `ref`). The URL by the rules of a repo name
+    (check_repo_url: a plain git URL, no password, token or query); every name by NAME_RE with a task text extension
+    (TASK_FILE_EXT); sizes 1..FILE_MAX; 1 to TASK_FILES_MAX files, no name twice."""
+    if not isinstance(fr, dict) or set(fr) != {"url", "ref", "files"} or not _ref_ok(fr["ref"]) or \
+            not isinstance(fr["files"], list) or not 1 <= len(fr["files"]) <= TASK_FILES_MAX:
+        raise Refused("bad_files_repo")
+    check_repo_url(fr["url"])
+    if denied_text(fr["url"].encode()):
+        raise Refused("bad_files_repo", "url")
+    seen = set()
+    for f in fr["files"]:
+        if not isinstance(f, dict) or set(f) != {"name", "sha256", "bytes"} or not isinstance(f["name"], str) or \
+                not NAME_RE.match(f["name"]) or not f["name"].endswith(TASK_FILE_EXT) or \
+                not HEX64_RE.match(str(f["sha256"])) or not isinstance(f["bytes"], int) or isinstance(f["bytes"], bool) or \
+                not 0 < f["bytes"] <= FILE_MAX or f["name"] in seen:
+            raise Refused("bad_files_repo", "file entry")
+        seen.add(f["name"])
+    return fr
 
 def check_task(d):
     """Task {task_id, task_hash, name, description, needs[], files[{name,sha256,bytes}], expires_at}
-    and, for a task with code only, repo {url, ref, base, bytes} (check_repo_ref)."""
-    if not isinstance(d, dict) or set(d) - {"repo"} != {"task_id", "task_hash", "name", "description", "needs",
-                                                        "files", "expires_at"}:
+    and, for a task with code only, repo {url, ref, base, bytes} (check_repo_ref); (1.3.0) for a task with a file
+    larger than INLINE_MAX, files_repo {url, ref, files[]} (check_files_repo). An inline file (files) is at most
+    INLINE_MAX bytes; no name is both inline and in the files repo; at most TASK_FILES_MAX files in all."""
+    if not isinstance(d, dict) or set(d) - {"repo", "files_repo"} != {"task_id", "task_hash", "name", "description",
+                                                                      "needs", "files", "expires_at"}:
         raise Refused("bad_task", "fields")
     if "repo" in d:
         check_repo_ref(d["repo"])
         if "repo" not in (d["needs"] if isinstance(d["needs"], list) else []):
             raise Refused("bad_task", "a task with a temp repo needs the tag repo")
+    if "files_repo" in d:
+        check_files_repo(d["files_repo"])
+        if "repo" not in (d["needs"] if isinstance(d["needs"], list) else []):
+            raise Refused("bad_task", "a task with a files repo needs the tag repo")
     if not ID_RE.match(str(d["task_id"])) or not HEX64_RE.match(str(d["task_hash"])) or \
             not isinstance(d["name"], str) or not NAME_RE.match(d["name"]) or \
             not isinstance(d["description"], str) or len(d["description"]) > 2000 or \
@@ -634,23 +690,41 @@ def check_task(d):
     for f in d["files"]:
         if not isinstance(f, dict) or set(f) != {"name", "sha256", "bytes"} or \
                 not isinstance(f["name"], str) or not NAME_RE.match(f["name"]) or \
-                not HEX64_RE.match(str(f["sha256"])) or not isinstance(f["bytes"], int) or \
-                f["bytes"] < 0 or f["bytes"] > 32 * 1024 * 1024 or f["name"] in seen:
+                not HEX64_RE.match(str(f["sha256"])) or not isinstance(f["bytes"], int) or isinstance(f["bytes"], bool) or \
+                f["bytes"] < 0 or f["name"] in seen:
             raise Refused("bad_task", "file entry")
+        if f["bytes"] > INLINE_MAX:                         # (1.3.0) a larger file goes by the files repo
+            raise Refused("bad_task", "inline file %s is larger than %d bytes: it goes by a files repo" % (f["name"], INLINE_MAX))
         seen.add(f["name"])
+    if "files_repo" in d:
+        names = [f["name"] for f in d["files_repo"]["files"]]
+        if seen & set(names):
+            raise Refused("bad_task", "a file is both inline and in the files repo")
+        if len(seen) + len(names) > TASK_FILES_MAX:
+            raise Refused("bad_task", "more than %d files" % TASK_FILES_MAX)
     return d
 
 def chunks_of(path):
-    n = max(1, -(-os.path.getsize(path) // CHUNK))
+    """The one chunk of an inline task file: (0, 1, bytes). (1.3.0) A file larger than INLINE_MAX never travels
+    inline: Refused too_large (it goes by a files repo)."""
+    size = os.path.getsize(path)
+    if size > INLINE_MAX:
+        raise Refused("too_large", "%s: %d bytes; a file larger than %d bytes goes by a files repo"
+                      % (os.path.basename(path), size, INLINE_MAX))
     with open(path, "rb") as f:
-        for i in range(n):
-            yield i, n, f.read(CHUNK)
+        b = f.read(INLINE_MAX + 1)
+    if len(b) > INLINE_MAX:
+        raise Refused("too_large", os.path.basename(path))
+    yield 0, 1, b
 
 def check_chunk(c):
+    """A file chunk {task_id, name, i, n, b64}. (1.3.0) An inline file is exactly ONE chunk (i 0, n 1) of at most
+    INLINE_MAX bytes (b64 text of at most CHUNK_B64_MAX characters)."""
     if not isinstance(c, dict) or set(c) != {"task_id", "name", "i", "n", "b64"} or \
             not ID_RE.match(str(c["task_id"])) or not isinstance(c["name"], str) or \
             not NAME_RE.match(c["name"]) or not isinstance(c["i"], int) or not isinstance(c["n"], int) \
-            or not 0 <= c["i"] < c["n"] <= 256 or not isinstance(c["b64"], str):
+            or isinstance(c["i"], bool) or isinstance(c["n"], bool) or c["i"] != 0 or c["n"] != 1 \
+            or not isinstance(c["b64"], str) or len(c["b64"]) > CHUNK_B64_MAX:
         raise Refused("bad_chunk")
     return c
 
@@ -833,6 +907,20 @@ def publish_repo(work, name, branch, root, url_base="", cmd=""):
         raise
     return url, bare
 
+def unpublish_repo(cmd, name, url):
+    """(apps 1.3.0) Run the node's own script that removes a temp repo from its git host: CMD NAME URL (the master's
+    files repo, a client's result repo). Its output is never shown or logged (it is not ours to print). Returns a
+    short text: "removed", "not asked" (no command), or why not."""
+    import shlex, subprocess
+    if not cmd:
+        return "not asked"
+    try:
+        r = subprocess.run(shlex.split(cmd) + [name, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=300)
+        return "removed" if r.returncode == 0 else "the unpublish command ended with exit code %d" % r.returncode
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return "the unpublish command could not be run (%s)" % type(e).__name__
+
 SSH_BATCH = "ssh -o BatchMode=yes"      # ssh for git never asks (no password, no passphrase, no host key question)
 NO_REDIRECT = "http.followRedirects=false"   # git option: a git host's answer never sends a fetch on to another address
 
@@ -999,6 +1087,15 @@ async def connect(url, key, inbox, ca_file=None, ca_pem=None, name="qnx", **kw):
 async def request_json(nc, subject, obj, timeout=5):
     m = await nc.request(subject, canon(obj), timeout=timeout)
     return loads(m.data)
+
+def check_msg_size(raw):
+    """(apps 1.3.0) An encoded message (bytes) that a master or a client is about to send, or that the broker took:
+    at most MSG_MAX bytes, else Refused too_large. Returns the bytes."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MSG_MAX:
+        raise Refused("too_large", "%s bytes; a message is at most %d bytes (the size rule: a file larger than %d bytes "
+                                   "goes by a files repo)" % (len(raw) if isinstance(raw, (bytes, bytearray)) else "?",
+                                                              MSG_MAX, INLINE_MAX))
+    return raw
 
 def die(msg, rc=2):
     sys.stderr.write("REFUSED: %s\n" % msg)

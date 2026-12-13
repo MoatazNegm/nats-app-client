@@ -129,6 +129,20 @@ def main():
              and refused(lambda: q.check_status({"state": "free text here"}), "not_coded"),
              "a progress status carries a note; every other field of a status stays a short code")
         step(refused(lambda: q.check_result(dict(r, extra="x")), "bad_result"), "a result with any other extra field is refused")
+        # (apps 1.3.0) the size rule: 50 KiB of file content per message, 96 KiB per message
+        t0 = {"task_id": "t-0123456789abcdef", "task_hash": th, "name": "s", "description": "s", "needs": ["api", "repo"],
+              "files": [{"name": "a.md", "sha256": th, "bytes": q.INLINE_MAX}], "expires_at": 1}
+        fr = {"url": "git://git.example/f-0123456789abcdef.git", "ref": "files",
+              "files": [{"name": "big.txt", "sha256": th, "bytes": q.INLINE_MAX + 1}]}
+        step(q.check_task(dict(t0)) and q.check_task(dict(t0, files_repo=fr)) and
+             refused(lambda: q.check_task(dict(t0, files=[dict(t0["files"][0], bytes=q.INLINE_MAX + 1)])), "bad_task") and
+             refused(lambda: q.check_task(dict(t0, files_repo=dict(fr, url="https://u:p@git.example/f.git"))), "bad_repo_url"),
+             "a task file of more than 50 KiB never comes inline: the signed task names a files repo (no password in its URL)")
+        big = [{"code": "f%03d_%s" % (i, "x" * 58), "step": i, "sev": "s" * 60} for i in range(500)]
+        rc = c.fit_result("t-0123456789abcdef", th, "fail", [{"n": i, "r": "y" * 60} for i in range(500)], big)
+        step(rc["findings"][-1] == {"code": "result_cut"} and len(q.canon(rc)) < q.MSG_MAX - 1024 and q.check_result(rc) and
+             refused(lambda: q.check_msg_size(b"x" * (q.MSG_MAX + 1)), "too_large"),
+             "a result larger than 96 KiB is cut to fit (finding result_cut); no message above MSG_MAX is sent")
         os.environ["QNX_SELFTEST_HOSTCRED"] = "x"
         try:
             names = c.RUNNER_ENV + tuple(c.runner_env_names("QNX_SELFTEST_OK"))

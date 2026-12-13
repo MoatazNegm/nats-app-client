@@ -124,6 +124,36 @@ in `client.log` (sheets E1). LAB ONLY: `tools/lab_runner.py` reads its switch fi
 `QNX_STATE_DIR` (the lab names it in `QNX_RUNNER_ENV`): `lab-sleep` (seconds per task), `lab-outcome`, `lab-edit`,
 `lab-no-edit`, `lab-big`, `lab-link`, so a lab can make a client busy or change its work without a restart.
 
+## Size rule (1.3.0)
+
+Version 1.3.0 of the master and the client follows the user's rule: the broker takes no large message from the
+master or a client, and no message carries more than 50 KiB of file content; a larger file goes by a temp git repo
+that the other side downloads, and the repo is deleted once the other side confirmed it got it.
+
+- **Inline** (through the broker): a task file of at most `INLINE_MAX` = 50 KiB, in exactly ONE chunk.
+- **Files repo**: a task with a larger file names a temp git repo of the master in its signed task:
+  `files_repo {url, ref, files[{name, sha256, bytes}]}` (it carries the tag `repo`: the client needs git). The
+  client fetches it like a task's temp repo (the allow list `QNX_REPO_ALLOW`, git without any credential), checks
+  every file's size and sha256 against the signed task, puts the files beside the inline ones
+  (`tasks/<id>/files/`, where the runner and the fixer read them) and sends the master the signed status
+  `files_received`. Any mismatch: the task ends `blocked` with the finding `files_fetch_failed` and nothing of the
+  files repo is used.
+- **Who deletes which repo, when**: the master deletes its files repo once this client confirmed (`files_received`)
+  or its result came, or the task was withdrawn, refused or expired. This client deletes its OWN result repo
+  (local, and on its git host with `QNX_UNPUBLISH_CMD`, e.g. `examples/unpublish-github.sh`) as soon as the master
+  sends the signed notice `repo_received {task_id}` (the master fetched it). The local result repos older than
+  `QNX_RESULT_KEEP_DAYS` still go too.
+- **Sessions**: the bridge never sends an HTTP body larger than 50 KiB: it answers status **413** with the short
+  code `body_too_large` instead; an application's answer larger than 50 KiB comes back from the session instance
+  as 413 `body_too_large` too.
+- **MSG_MAX** = 96 KiB: the client never sends a message larger than that as it is encoded (`too_large`). A result
+  whose steps and findings would make it larger is cut to fit, findings first, from the end, and carries the
+  finding `result_cut`; the runner's whole result stays in `tasks/<id>/result.json` on this node. (The simplest
+  safe way: the result repo is published before the result is made, so nothing is added to it.)
+
+**What if my channel is on a shared (multi-tenant) broker?** Nothing changes for the master or the client: they need
+only the broker URL and their own keys; the broker keeps each channel in its own account.
+
 ## Tests
 
 Self-test: `./app.sh selftest`. Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.
