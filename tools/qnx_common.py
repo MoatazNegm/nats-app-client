@@ -7,7 +7,7 @@ envelope of plan 11.4 with replay protection, canonical JSON, the coded-field ch
 subject names of plan 18.7 and the TLS-pinned connection helper. No secret is ever
 printed or logged by this module.
 """
-import base64, fcntl, fnmatch, hashlib, json, logging, os, re, secrets, ssl, stat, sys, time
+import base64, fcntl, fnmatch, hashlib, json, logging, os, re, secrets, ssl, stat, sys, threading, time
 
 # (1.3.0) every QNX tool makes its files at most rw-r--r-- (dirs rwxr-xr-x), also when it is started with umask 0
 # (docker exec): only the bits for others and the group to write are added, a stricter umask stays
@@ -255,20 +255,29 @@ class Locked:
             pass
         # (validator run 22) a wait for the lock is never silent: after LOCK_TELL seconds one line on stderr names the
         # lock file and the process that holds it (a tool stopped with Ctrl-Z holds its lock until it goes on)
-        t0, told = time.time(), False
-        while True:
-            try:
-                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                pass
-            if not told and time.time() - t0 >= LOCK_TELL:
-                told = True
-                who = flock_pid(self.p)
-                sys.stderr.write("waiting for %s: another tool of this role holds it%s; a tool stopped with Ctrl-Z holds it "
-                                 "until it goes on (fg) or ends\n" % (self.p, " (process %s)" % who if who else ""))
-                sys.stderr.flush()
-            time.sleep(0.05)
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self
+        except BlockingIOError:
+            pass
+        # (validator run 23) the wait itself is the kernel's own (a blocking flock, its fair queue); a timer only says it
+        t0, told = time.time(), []
+        def tell():
+            told.append(True)
+            who = flock_pid(self.p)
+            sys.stderr.write("waiting for %s: another tool of this role holds it%s; a tool stopped with Ctrl-Z holds it "
+                             "until it goes on (fg) or ends\n" % (self.p, " (process %s)" % who if who else ""))
+            sys.stderr.flush()
+        timer = threading.Timer(LOCK_TELL, tell)
+        timer.daemon = True
+        timer.start()
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        except BaseException:
+            self.f.close()
+            raise
+        finally:
+            timer.cancel()
         if told:
             sys.stderr.write("%s taken after %.0f s\n" % (self.p, time.time() - t0))
             sys.stderr.flush()

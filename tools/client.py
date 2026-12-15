@@ -40,7 +40,7 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
 
 CLIENT_VERSION = "qnxc-1.0"
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
-ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # a task id that can name a directory of spool/
+ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
 # PUBLIC result repo). It gets these names when they are set, the QNX_TASK_* / QNX_SESSION_FILE / QNX_BRIDGE_URL /
 # QNX_REPO_* values of its task, and the names the operator lists himself (--runner-env, QNX_RUNNER_ENV).
@@ -160,6 +160,7 @@ class Client:
         self.fix_ev = asyncio.Event()                         # a fixer's result came (./app.sh result)
         self.fr_logged = set()                                # (1.2.1) tasks whose kept fix repo was logged as legacy
         self.flush_lock = asyncio.Lock()
+        self.spool_stuck = set()                              # (validator run 23) spool entries said once
         async def err(e):
             if "authorization violation" in str(e).lower():
                 self.auth_errors += 1
@@ -324,9 +325,20 @@ class Client:
         try:
             for n in os.listdir(self.p("spool")):
                 p = self.p("spool", n)
-                if n not in self.st["tasks"] and os.path.isdir(p) and time.time() - os.stat(p).st_mtime > SPOOL_KEEP:
+                if n in self.st["tasks"] or time.time() - os.lstat(p).st_mtime <= SPOOL_KEEP:
+                    continue
+                if os.path.islink(p) or not os.path.isdir(p):    # (validator run 23) never followed: the entry itself
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                else:
                     shutil.rmtree(p, ignore_errors=True)
+                if not os.path.lexists(p):                       # (validator run 23) said only when it is gone
                     self.log("spool of task", n[:64], "removed: older than a day, the task never came")
+                elif n not in self.spool_stuck:                  # and an entry that can not go is said once
+                    self.spool_stuck.add(n)
+                    self.log("spool entry", n[:64], "is older than a day and could not be removed: remove it by hand")
         except OSError:
             pass
 
