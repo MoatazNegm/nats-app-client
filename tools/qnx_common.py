@@ -7,7 +7,7 @@ envelope of plan 11.4 with replay protection, canonical JSON, the coded-field ch
 subject names of plan 18.7 and the TLS-pinned connection helper. No secret is ever
 printed or logged by this module.
 """
-import base64, fcntl, fnmatch, hashlib, json, logging, os, re, secrets, ssl, stat, sys, threading, time
+import base64, errno, fcntl, fnmatch, hashlib, json, logging, os, re, secrets, ssl, stat, sys, threading, time
 
 # (1.3.0) every QNX tool makes its files at most rw-r--r-- (dirs rwxr-xr-x), also when it is started with umask 0
 # (docker exec): only the bits for others and the group to write are added, a stricter umask stays
@@ -257,9 +257,13 @@ class Locked:
         # lock file and the process that holds it (a tool stopped with Ctrl-Z holds its lock until it goes on)
         try:
             fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return self
         except BlockingIOError:
             pass
+        except BaseException:                            # (validator run 26) an interrupt or ENOLCK here: the file is
+            self.f.close()                               # closed, so a lock just taken is let go with it
+            raise
+        else:
+            return self
         # (validator run 23) the wait itself is the kernel's own (a blocking flock, its fair queue); a timer only says it
         # (validator run 24) the timer and the end of the wait share one gate: the line is said before the lock is
         # taken or not at all, and never names this process
@@ -293,13 +297,17 @@ class Locked:
                 sys.stderr.write("%s taken after %.0f s\n" % (self.p, time.time() - t0))
                 sys.stderr.flush()
         except BaseException:
-            fcntl.flock(self.f, fcntl.LOCK_UN)
-            self.f.close()
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_UN)
+            finally:                                     # (validator run 26) closed even if a second interrupt lands
+                self.f.close()
             raise
         return self
     def __exit__(self, *a):
-        fcntl.flock(self.f, fcntl.LOCK_UN)
-        self.f.close()
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        finally:
+            self.f.close()
 
 
 LOCK_TELL = 5.0      # (validator run 22) seconds a tool waits for a lock before it says so
@@ -787,31 +795,86 @@ def check_chunk(c):
         raise Refused("bad_chunk")
     return c
 
+_CX = getattr(os, "O_CLOEXEC", 0)
+
+def _task_dir(root, tid, make=False):
+    """(validator run 26) The folder root/<task_id>, opened (fd) without following a link: Refused bad_spool when it
+    is a link or not a folder; FileNotFoundError when it is not there (and make is not set)."""
+    d = os.path.join(root, tid)
+    if make:
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        except FileExistsError:                          # a plain file there: refused just below
+            pass
+    try:
+        return os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CX)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Refused("bad_spool", tid)
+
+def _plain(dfd, name, flags, mode=0o666):
+    """(validator run 26) A file in the folder dfd, never through a link and never a pipe or a device: the open fd."""
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | _CX, mode, dir_fd=dfd)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
+            raise Refused("bad_spool", name)
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Refused("bad_spool", name)
+    return fd
+
 def store_chunk(root, c):
-    """Write one chunk under root/<task_id>/<name>.part<i>; join when the last one is there."""
-    d = os.path.join(root, c["task_id"])
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    with open(os.path.join(d, "%s.part%d" % (c["name"], c["i"])), "wb") as f:
-        f.write(b64d(c["b64"]))
-    parts = [os.path.join(d, "%s.part%d" % (c["name"], i)) for i in range(c["n"])]
-    if all(os.path.exists(p) for p in parts):
-        with open(os.path.join(d, c["name"]), "wb") as out:
+    """Write one chunk under root/<task_id>/<name>.part<i>; join when the last one is there. (validator run 26) The
+    folder and its files are never written through a link: Refused bad_spool."""
+    dfd = _task_dir(root, c["task_id"], make=True)
+    try:
+        def put(name, b):
+            with os.fdopen(_plain(dfd, name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "wb") as f:
+                f.write(b)
+        def there(name):
+            try:
+                return stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode)
+            except FileNotFoundError:
+                return False
+        put("%s.part%d" % (c["name"], c["i"]), b64d(c["b64"]))
+        parts = ["%s.part%d" % (c["name"], i) for i in range(c["n"])]
+        if all(there(p) for p in parts):
+            b = b""
             for p in parts:
-                with open(p, "rb") as f:
-                    out.write(f.read())
-        for p in parts:
-            os.remove(p)
+                with os.fdopen(_plain(dfd, p, os.O_RDONLY), "rb") as f:
+                    b += f.read()
+            put(c["name"], b)
+            for p in parts:
+                os.remove(p, dir_fd=dfd)
+    finally:
+        os.close(dfd)
 
 def check_files(root, task):
-    """Every file of the manifest is present under root/<task_id> with its sha256 and size."""
-    for f in task["files"]:
-        p = os.path.join(root, task["task_id"], f["name"])
-        if not os.path.isfile(p):
-            raise Refused("missing_file", f["name"])
-        with open(p, "rb") as fh:
-            b = fh.read()
-        if len(b) != f["bytes"] or sha256hex(b) != f["sha256"]:
-            raise Refused("bad_file_hash", f["name"])
+    """Every file of the manifest is present under root/<task_id> with its sha256 and size. (validator run 26) Read
+    without following a link: a linked folder is Refused bad_spool, a linked or not plain file missing_file."""
+    if not task["files"]:
+        return
+    try:
+        dfd = _task_dir(root, task["task_id"])
+    except FileNotFoundError:
+        raise Refused("missing_file", task["files"][0]["name"])
+    try:
+        for f in task["files"]:
+            try:
+                fd = _plain(dfd, f["name"], os.O_RDONLY)
+            except (FileNotFoundError, Refused):
+                raise Refused("missing_file", f["name"])
+            with os.fdopen(fd, "rb") as fh:
+                b = fh.read()
+            if len(b) != f["bytes"] or sha256hex(b) != f["sha256"]:
+                raise Refused("bad_file_hash", f["name"])
+    finally:
+        os.close(dfd)
 
 
 # ---------- the temporary git repo of a task with code ----------

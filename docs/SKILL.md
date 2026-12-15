@@ -196,7 +196,9 @@ the same as on a broker of its own, and this skill stays tenant-free.
 - No message of this client is larger than 96 KiB: `client.py` refuses to send it (`too_large`). A result whose
   steps and findings would be larger is cut to fit, from the end, and carries the finding `result_cut`; the
   runner's whole result stays in `tasks/<task_id>/result.json` on this node.
-- An inline task file is at most 50 KiB and comes as ONE chunk (`bad_chunk` otherwise).
+- An inline task file is at most 50 KiB and comes as ONE chunk (`bad_chunk` otherwise). A chunk is never written
+  through a link: when `spool/<task>/` or a part file there is a link or not a plain file, it is refused `bad_spool`;
+  a task whose spool folder or file is a link is refused `missing_file` (nothing is read through it).
 - The bridge never sends a body over 50 KiB: a larger request is answered `413 {"error":"body_too_large"}` and
   nothing is sent.
 - Files over 50 KiB: use the apps 1.3.0 or send the file through a task repo. A task that names a files repo
