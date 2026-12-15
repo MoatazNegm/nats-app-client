@@ -323,10 +323,14 @@ class Client:
         """(validator run 22) Files of a task that never came (a grant that ended while this client was stopped):
         a spool directory older than a day that belongs to no task here leaves."""
         try:
-            for n in os.listdir(self.p("spool")):
-                p = self.p("spool", n)
-                if n in self.st["tasks"] or time.time() - os.lstat(p).st_mtime <= SPOOL_KEEP:
-                    continue
+            names = os.listdir(self.p("spool"))
+        except OSError:
+            return
+        for n in names:
+            p = self.p("spool", n)
+            try:                                             # (validator run 24) one entry that fails or is gone
+                if n in self.st["tasks"] or time.time() - os.lstat(p).st_mtime <= SPOOL_KEEP:   # meanwhile never
+                    continue                                 # stops the pass: the next entry
                 if os.path.islink(p) or not os.path.isdir(p):    # (validator run 23) never followed: the entry itself
                     try:
                         os.unlink(p)
@@ -339,8 +343,8 @@ class Client:
                 elif n not in self.spool_stuck:                  # and an entry that can not go is said once
                     self.spool_stuck.add(n)
                     self.log("spool entry", n[:64], "is older than a day and could not be removed: remove it by hand")
-        except OSError:
-            pass
+            except OSError:
+                continue
 
     def take_task(self, m):
         env = m.get("task") if isinstance(m, dict) else None

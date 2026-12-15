@@ -261,13 +261,19 @@ class Locked:
         except BlockingIOError:
             pass
         # (validator run 23) the wait itself is the kernel's own (a blocking flock, its fair queue); a timer only says it
-        t0, told = time.time(), []
+        # (validator run 24) the timer and the end of the wait share one gate: the line is said before the lock is
+        # taken or not at all, and never names this process
+        t0, gate, told, taken = time.time(), threading.Lock(), [], []
         def tell():
-            told.append(True)
-            who = flock_pid(self.p)
-            sys.stderr.write("waiting for %s: another tool of this role holds it%s; a tool stopped with Ctrl-Z holds it "
-                             "until it goes on (fg) or ends\n" % (self.p, " (process %s)" % who if who else ""))
-            sys.stderr.flush()
+            with gate:
+                if taken:
+                    return
+                told.append(True)
+                who = flock_pid(self.p)
+                who = "" if who == str(os.getpid()) else who
+                sys.stderr.write("waiting for %s: another tool of this role holds it%s; a tool stopped with Ctrl-Z holds "
+                                 "it until it goes on (fg) or ends\n" % (self.p, " (process %s)" % who if who else ""))
+                sys.stderr.flush()
         timer = threading.Timer(LOCK_TELL, tell)
         timer.daemon = True
         timer.start()
@@ -278,6 +284,8 @@ class Locked:
             raise
         finally:
             timer.cancel()
+            with gate:
+                taken.append(True)
         if told:
             sys.stderr.write("%s taken after %.0f s\n" % (self.p, time.time() - t0))
             sys.stderr.flush()
