@@ -281,14 +281,21 @@ class Locked:
             fcntl.flock(self.f, fcntl.LOCK_EX)
         except BaseException:
             self.f.close()
-            raise
-        finally:
             timer.cancel()
             with gate:
                 taken.append(True)
-        if told:
-            sys.stderr.write("%s taken after %.0f s\n" % (self.p, time.time() - t0))
-            sys.stderr.flush()
+            raise
+        try:                                             # (validator run 25) an interrupt from here on lets go of the
+            timer.cancel()                               # lock just taken: it never stays held by a tool that gave up
+            with gate:
+                taken.append(True)
+            if told:
+                sys.stderr.write("%s taken after %.0f s\n" % (self.p, time.time() - t0))
+                sys.stderr.flush()
+        except BaseException:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
+            raise
         return self
     def __exit__(self, *a):
         fcntl.flock(self.f, fcntl.LOCK_UN)
