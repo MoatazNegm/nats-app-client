@@ -813,8 +813,10 @@ def _task_dir(root, tid, make=False):
     except OSError:
         raise Refused("bad_spool", tid)
 
-def _plain(dfd, name, flags, mode=0o666):
-    """(validator run 26) A file in the folder dfd, never through a link and never a pipe or a device: the open fd."""
+def _plain(dfd, name, flags, mode=0o666, write=False):
+    """(validator run 26) A file in the folder dfd, never through a link and never a pipe or a device: the open fd.
+    (validator run 27) To write (write=True, opened without O_TRUNC): a file with another hard link is refused
+    bad_spool before anything is changed, then it is emptied; the fd is closed on every refusal."""
     try:
         fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | _CX, mode, dir_fd=dfd)
     except FileNotFoundError:
@@ -823,9 +825,15 @@ def _plain(dfd, name, flags, mode=0o666):
         if e.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
             raise Refused("bad_spool", name)
         raise
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (write and st.st_nlink != 1):
+            raise Refused("bad_spool", name)
+        if write:
+            os.ftruncate(fd, 0)
+    except BaseException:
         os.close(fd)
-        raise Refused("bad_spool", name)
+        raise
     return fd
 
 def store_chunk(root, c):
@@ -834,7 +842,7 @@ def store_chunk(root, c):
     dfd = _task_dir(root, c["task_id"], make=True)
     try:
         def put(name, b):
-            with os.fdopen(_plain(dfd, name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "wb") as f:
+            with os.fdopen(_plain(dfd, name, os.O_WRONLY | os.O_CREAT, write=True), "wb") as f:
                 f.write(b)
         def there(name):
             try:

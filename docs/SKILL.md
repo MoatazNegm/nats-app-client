@@ -197,8 +197,14 @@ the same as on a broker of its own, and this skill stays tenant-free.
   steps and findings would be larger is cut to fit, from the end, and carries the finding `result_cut`; the
   runner's whole result stays in `tasks/<task_id>/result.json` on this node.
 - An inline task file is at most 50 KiB and comes as ONE chunk (`bad_chunk` otherwise). A chunk is never written
-  through a link: when `spool/<task>/` or a part file there is a link or not a plain file, it is refused `bad_spool`;
-  a task whose spool folder or file is a link is refused `missing_file` (nothing is read through it).
+  through a link or into a file with a second hard link: when `spool/<task>/` or a part file there is one, or is not
+  a plain folder or file, the chunk is refused `bad_spool` (the broker then counts the delivery as not answered and
+  offers the task to another client).
+- When a task comes, `spool/<task>` itself is first moved into the task's own folder `tasks/<task>/` (only this
+  client writes there) and checked there, so nothing can swap it meanwhile: a spool entry that is a link or a plain
+  file is refused `bad_spool`, also for a task with no files, and is removed as itself (never what it points to); a
+  file that is missing, a link or not a plain file is `missing_file`; a file with another size or sha256
+  `bad_file_hash`. A refused task leaves no `tasks/<task>/`.
 - The bridge never sends a body over 50 KiB: a larger request is answered `413 {"error":"body_too_large"}` and
   nothing is sent.
 - Files over 50 KiB: use the apps 1.3.0 or send the file through a task repo. A task that names a files repo
@@ -439,7 +445,7 @@ a real host and never with a real token. Another git host: write your own comman
 | task with code: the runner's change holds a path of the deny list, a text that looks like a key or a token, a link or a git link | NOTHING is published (no repo at the git host, no local result repo, no `patch.diff`); result `error` with `secret_in_result` (or `link_in_result` when links are the only hits); the paths and rules are in `client.log` and `tasks/<task_id>/refused-paths.txt`, never the text |
 | `--runner-env` holds something that is not a variable name (`A=B`) | `REFUSED: --runner-env (QNX_RUNNER_ENV) takes NAMES of environment variables ...`, exit 2, nothing connects |
 | key not in the broker's list (or removed while running) | `REFUSED: ... refuses this key`, exit 4; no endless reconnect |
-| task without a valid master signature, expired, malformed, file hash wrong | signed answer `refused` with the code (`bad_signature`, `expired`, `bad_task`, `missing_file`, `bad_file_hash`); the task never runs |
+| task without a valid master signature, expired, malformed, file hash wrong | signed answer `refused` with the code (`bad_signature`, `expired`, `bad_task`, `missing_file`, `bad_file_hash`, `bad_spool`: the task's spool folder is a link or not a folder); the task never runs |
 | note without a valid master signature, for another cid, or replayed | answered `{"ok": false, "code": ...}` (`bad_signature`, `not_for_me`, `replay_nonce`); nothing is stored |
 | no session note within `--session-wait` | result `blocked` with finding `no_session` |
 | (1.3.0) a task that names a files repo (`files_repo`: task files over 50 KiB, from the master APP 1.3.0) | the runner is NOT started; result `blocked` with finding `files_fetch_failed`; use the client app 1.3.0 for such tasks, or have the master send the file through a task repo |

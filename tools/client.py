@@ -91,6 +91,16 @@ def judged(d):
     return d.get("verdict") in ("accepted", "rejected") and d.get("why") not in NOT_JUDGED
 
 
+def drop_entry(p):
+    """(validator run 27) Remove p itself: a link or a file is unlinked (never what it points to), a folder removed."""
+    try:
+        if os.path.islink(p) or not os.path.isdir(p):
+            os.unlink(p)
+        else:
+            shutil.rmtree(p, ignore_errors=True)
+    except FileNotFoundError:
+        pass
+
 class Client:
     def __init__(self, a):
         self.a = a
@@ -363,14 +373,31 @@ class Client:
             elif tid in self.st["queue"]:
                 state, place = "queued", self.st["queue"].index(tid) + 1
             else:
-                check_files(self.p("spool"), d)                             # sha256 and size of every file
+                td = self.p("tasks", tid)
                 os.makedirs(self.p("tasks"), mode=0o700, exist_ok=True)
-                shutil.rmtree(self.p("tasks", tid), ignore_errors=True)
-                os.makedirs(self.p("tasks", tid), mode=0o700)
-                if os.path.isdir(self.p("spool", tid)):
-                    shutil.move(self.p("spool", tid), self.p("tasks", tid, "files"))
-                else:
-                    os.makedirs(self.p("tasks", tid, "files"))
+                drop_entry(td)
+                os.makedirs(td, mode=0o700)
+                try:
+                    # (validator run 27) the spool entry itself is moved first into the task's own folder, where only
+                    # this client writes, and checked there: a link or a plain file moves as itself and is refused
+                    # bad_spool, also for a task with no files; nothing is read through it and no swap comes between
+                    got = os.path.join(td, tid)
+                    try:
+                        os.rename(self.p("spool", tid), got)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        raise Refused("bad_spool", tid)
+                    check_files(td, d)                                      # sha256 and size of every file
+                    if os.path.islink(got) or (os.path.lexists(got) and not os.path.isdir(got)):
+                        raise Refused("bad_spool", tid)
+                    if os.path.lexists(got):
+                        os.rename(got, os.path.join(td, "files"))
+                    else:
+                        os.makedirs(os.path.join(td, "files"))
+                except BaseException:
+                    drop_entry(td)                                          # a link leaves as itself
+                    raise
                 write_json(self.p("tasks", tid, "task.json"), d)
                 self.st["tasks"][tid] = {"env": env}
                 if self.offer and self.offer["task_id"] == tid:             # the granted task is here
