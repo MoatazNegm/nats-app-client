@@ -253,11 +253,46 @@ class Locked:
             os.fchmod(self.f.fileno(), 0o600)
         except OSError:
             pass
-        fcntl.flock(self.f, fcntl.LOCK_EX)
+        # (validator run 22) a wait for the lock is never silent: after LOCK_TELL seconds one line on stderr names the
+        # lock file and the process that holds it (a tool stopped with Ctrl-Z holds its lock until it goes on)
+        t0, told = time.time(), False
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            if not told and time.time() - t0 >= LOCK_TELL:
+                told = True
+                who = flock_pid(self.p)
+                sys.stderr.write("waiting for %s: another tool of this role holds it%s; a tool stopped with Ctrl-Z holds it "
+                                 "until it goes on (fg) or ends\n" % (self.p, " (process %s)" % who if who else ""))
+                sys.stderr.flush()
+            time.sleep(0.05)
+        if told:
+            sys.stderr.write("%s taken after %.0f s\n" % (self.p, time.time() - t0))
+            sys.stderr.flush()
         return self
     def __exit__(self, *a):
         fcntl.flock(self.f, fcntl.LOCK_UN)
         self.f.close()
+
+
+LOCK_TELL = 5.0      # (validator run 22) seconds a tool waits for a lock before it says so
+
+
+def flock_pid(path):
+    """(validator run 22) The process id that holds the flock of path (from /proc/locks), or "" if none is seen."""
+    try:
+        st = os.stat(path)
+        dev = "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+        for line in open("/proc/locks"):
+            f = line.split()
+            if len(f) > 5 and f[1] == "FLOCK" and f[5] == dev and "->" not in line:
+                return f[4]
+    except OSError:
+        pass
+    return ""
 
 
 # ---------- keys (NATS NKeys, user type) ----------

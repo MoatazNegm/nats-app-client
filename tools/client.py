@@ -39,6 +39,8 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
 
 CLIENT_VERSION = "qnxc-1.0"
+SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
+ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # a task id that can name a directory of spool/
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
 # PUBLIC result repo). It gets these names when they are set, the QNX_TASK_* / QNX_SESSION_FILE / QNX_BRIDGE_URL /
 # QNX_REPO_* values of its task, and the names the operator lists himself (--runner-env, QNX_RUNNER_ENV).
@@ -213,6 +215,7 @@ class Client:
 
     async def announce(self):
         """One announce = one NEW signed envelope (new nonce, sequence number, time)."""
+        self.old_spool()
         if self.left or not self.nc.is_connected:
             return
         d = {"capabilities": self.caps, "client_version": CLIENT_VERSION, "holding": self.holding(),
@@ -309,8 +312,23 @@ class Client:
         """The offer is over: another client got the task (or the task was withdrawn or held)."""
         if isinstance(wd, dict) and self.offer and self.offer["q"] == str(wd.get("q", "")):
             self.log("offer withdrawn", self.offer["task_id"])
-            self.offer = None
+            tid = self.offer["task_id"]
+            if self.offer["granted"] and ID_OK.match(tid) and tid not in self.st["tasks"] and tid not in self.st["done"]:
+                shutil.rmtree(self.p("spool", tid), ignore_errors=True)   # (validator run 22) the files that came for
+            self.offer = None                                            # a grant that ended: they leave at once
             self.save()
+
+    def old_spool(self):
+        """(validator run 22) Files of a task that never came (a grant that ended while this client was stopped):
+        a spool directory older than a day that belongs to no task here leaves."""
+        try:
+            for n in os.listdir(self.p("spool")):
+                p = self.p("spool", n)
+                if n not in self.st["tasks"] and os.path.isdir(p) and time.time() - os.stat(p).st_mtime > SPOOL_KEEP:
+                    shutil.rmtree(p, ignore_errors=True)
+                    self.log("spool of task", n[:64], "removed: older than a day, the task never came")
+        except OSError:
+            pass
 
     def take_task(self, m):
         env = m.get("task") if isinstance(m, dict) else None
