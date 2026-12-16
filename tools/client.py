@@ -27,8 +27,9 @@ and on its git host with --unpublish-cmd). The session bridge never sends a body
 body_too_large instead.
 The client only dials out. It pins the certificate authority and the master's public key from the
 key file, acts on a task or a note only with a valid master signature, and never prints the seed."""
-import argparse, asyncio, glob, hashlib, json, os, re, secrets, shlex, shutil, signal, sys, time, traceback
+import argparse, asyncio, errno, glob, hashlib, json, os, re, secrets, shlex, shutil, signal, sys, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qnx_common import _task_dir, _plain  # noqa: E402  (validator run 28) the spool readers that never follow a link
 from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_line, canon, check_chunk, check_files,
                         check_tags, check_task, connect, die, loads, make_result, now, open_env, read_json,
                         read_secret_file, request_json, result_expiry, seal, sha256hex, store_chunk, valid_pub, write_json,
@@ -90,6 +91,33 @@ def judged(d):
     """True for the data of a receipt that carries a real verdict on a result."""
     return d.get("verdict") in ("accepted", "rejected") and d.get("why") not in NOT_JUDGED
 
+
+def copy_spool(root, tid, files, dst):
+    """(validator run 28) spool/ and tasks/ on two filesystems (no rename between them): the manifest's files are
+    copied into dst, each read without following a link (a linked or plain-file task folder is Refused bad_spool);
+    a file that is missing or not plain is not copied (check_files then says missing_file); the spool entry goes."""
+    try:
+        dfd = _task_dir(root, tid)
+    except FileNotFoundError:
+        return
+    except Refused:
+        drop_entry(os.path.join(root, tid))                          # a link leaves as itself
+        raise
+    try:
+        os.makedirs(dst, mode=0o700)
+        for f in files:
+            try:
+                fd = _plain(dfd, f["name"], os.O_RDONLY)
+            except (FileNotFoundError, Refused):
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                b = fh.read(f["bytes"] + 1)
+            with os.fdopen(os.open(os.path.join(dst, f["name"]), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                   0o600), "wb") as out:
+                out.write(b)
+    finally:
+        os.close(dfd)
+    drop_entry(os.path.join(root, tid))
 
 def drop_entry(p):
     """(validator run 27) Remove p itself: a link or a file is unlinked (never what it points to), a folder removed."""
@@ -386,8 +414,10 @@ class Client:
                         os.rename(self.p("spool", tid), got)
                     except FileNotFoundError:
                         pass
-                    except OSError:
-                        raise Refused("bad_spool", tid)
+                    except OSError as e:
+                        if e.errno != errno.EXDEV:
+                            raise Refused("bad_spool", tid)
+                        copy_spool(self.p("spool"), tid, d["files"], got)   # (validator run 28) spool on another disk
                     check_files(td, d)                                      # sha256 and size of every file
                     if os.path.islink(got) or (os.path.lexists(got) and not os.path.isdir(got)):
                         raise Refused("bad_spool", tid)

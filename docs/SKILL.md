@@ -204,7 +204,9 @@ the same as on a broker of its own, and this skill stays tenant-free.
   client writes there) and checked there, so nothing can swap it meanwhile: a spool entry that is a link or a plain
   file is refused `bad_spool`, also for a task with no files, and is removed as itself (never what it points to); a
   file that is missing, a link or not a plain file is `missing_file`; a file with another size or sha256
-  `bad_file_hash`. A refused task leaves no `tasks/<task>/`.
+  `bad_file_hash`. A refused task leaves no `tasks/<task>/`. When `spool/` is on another filesystem than `tasks/` (a
+  link or a mount), the files the task names are copied instead (each read without following a link), checked in the
+  task's folder the same way, and `spool/<task>` is removed.
 - The bridge never sends a body over 50 KiB: a larger request is answered `413 {"error":"body_too_large"}` and
   nothing is sent.
 - Files over 50 KiB: use the apps 1.3.0 or send the file through a task repo. A task that names a files repo
