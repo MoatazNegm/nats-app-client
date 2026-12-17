@@ -154,6 +154,13 @@ that the other side downloads, and the repo is deleted once the other side confi
 **What if my channel is on a shared (multi-tenant) broker?** Nothing changes for the master or the client: they need
 only the broker URL and their own keys; the broker keeps each channel in its own account.
 
+## Standby master (DR, 1.4.0)
+
+Nothing to set up. The key file still names the primary master. When the primary signs a delegation note for its
+standby, the client keeps it (`delegation.json` in the state directory, the highest serial wins, an empty key
+revokes) and then takes tasks and notices the standby signs. Without a valid note it refuses them
+(`not_delegated`). The client announces `qnxc-1.4`. Protocol: `references/protocol.md` section 12.
+
 ## Tests
 
 Self-test: `./app.sh selftest`. Sheets (features C1-C6, G2, E1; S1 sessions, B9 one connection per key, M7 terms; Q1-04 runs quick start A of this file as written): `../sheets/INDEX.md`, results `../sheets/RESULTS.md`.

@@ -38,8 +38,9 @@ from qnx_common import (Key, Refused, ReplayGuard, S, SeqStore, VOCAB, append_li
                         deny_file_lines, deny_rules_of, scan_change, NO_REDIRECT,
                         check_fix_repo, check_note, pid_running, ID_RE, OUTCOMES, qualify_fix_repo, travel_fix_repo,
                         INLINE_MAX, MSG_MAX, check_msg_size, STATUS_STATES, unpublish_repo)
+import client_dr  # noqa: E402  (1.4.0) a delegated standby master
 
-CLIENT_VERSION = "qnxc-1.0"
+CLIENT_VERSION = "qnxc-1.4"                  # 1.4: takes what a delegated standby master signs (client_dr)
 SPOOL_KEEP = 86400           # (validator run 22) seconds the files of a task that never came stay in spool/
 ID_OK = re.compile(r"^[A-Za-z0-9_-]{6,64}$")   # a task id that can name a directory of spool/ (as ID_RE: no dot)
 # The runner does NOT get the client's environment (a credential of this node could sit in it and end up in a
@@ -270,6 +271,12 @@ class Client:
                          "announce answered by the broker: NOT registered, code %s" % res.get("code", ""))
             self.info["announces"] += 1
             self.info["announce_code"] = res.get("code", "")
+            if isinstance(res, dict) and res.get("delegation"):  # (1.4.0) the latest note of the primary
+                try:
+                    if client_dr.take(self.dir, self.master, res["delegation"]):
+                        self.log("delegation note kept: standby", client_dr.standby_key(self.dir, self.master)[:8] or "revoked")
+                except Refused as r:
+                    self.log("delegation note refused", r.code)
         except Exception as e:
             self.info["registered"] = False
             self.log("announce not answered", type(e).__name__)
@@ -306,6 +313,11 @@ class Client:
                 out = self.take_task(loads(msg.data))
             elif what == "notice":
                 out = canon(self.take_notice(loads(msg.data)))
+            elif what == "delegation":                        # (1.4.0) the primary names (or revokes) its standby
+                kept = client_dr.take(self.dir, self.master, loads(msg.data))
+                if kept:
+                    self.log("delegation note kept: standby", client_dr.standby_key(self.dir, self.master)[:8] or "revoked")
+                out = canon({"ok": True, "kept": kept})
             else:
                 return
         except Refused as r:
@@ -389,7 +401,8 @@ class Client:
         nonce = env.get("nonce", "") if isinstance(env, dict) else ""
         tid, place, reason = "", 0, ""
         try:
-            d = open_env(env, self.master, kind="task", cid="master")     # the master's signature, expiry
+            pub, signer = client_dr.signer_of(self.dir, self.master, env)  # (1.4.0) the primary or its delegated standby
+            d = open_env(env, pub, kind="task", cid=signer)                 # the master's signature, expiry
             check_task(d)
             tid = d["task_id"]
             if env["task_id"] != tid:
@@ -445,7 +458,8 @@ class Client:
                                            "reason": reason}, task_id=tid if tid else "")
 
     def take_notice(self, env):
-        d = open_env(env, self.master, kind="notice", cid="master", guard=self.guard, signer="master",
+        pub, signer = client_dr.signer_of(self.dir, self.master, env)      # (1.4.0) the primary or its delegated standby
+        d = open_env(env, pub, kind="notice", cid=signer, guard=self.guard, signer=signer,
                      check_seq=False)                                       # signature, expiry, replay (nonce)
         if not isinstance(d, dict) or d.get("to") != self.cid:
             raise Refused("not_for_me")

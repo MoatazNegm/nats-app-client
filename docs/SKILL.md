@@ -8,7 +8,7 @@ description: >
   name of its own temp repo (no code goes through the broker). Use this skill when asked to: start, check or
   stop a client; find out why the broker refuses a client; announce capabilities; look at the client's queue;
   write or plug in the runner; reach a black-box session through the bridge; find out why a task was refused or
-  a result with code was not published; run the client sheets. Do NOT use it to make keys (the user does), to
+  a result with code was not published; follow a delegated standby; run the client sheets. Do NOT use it to make keys (the user does), to
   change the key list or send tasks (`nats-role-master`), to run the broker (`nats-role-broker`), or for the
   Smart Pole module mode.
 ---
@@ -212,6 +212,16 @@ the same as on a broker of its own, and this skill stays tenant-free.
 - Files over 50 KiB: use the apps 1.3.0 or send the file through a task repo. A task that names a files repo
   (`files_repo`, made by the master APP 1.3.0) is not fetched by this skill: it ends `blocked` with the finding
   `files_fetch_failed` (`client.log`: `files repo not taken ... use the client app 1.3.0`).
+
+## Standby master (DR, 1.4.0)
+
+The tenant may have a standby master besides its primary. The client's key file still names ONE master key, the
+primary's. The standby's key reaches the client only in a delegation note the primary signs; the broker hands it
+out in the answer to every announce and on `qnx.c.<cid>.down.delegation`. The client keeps the note with the
+highest serial in `delegation.json` (state directory) and then takes tasks and notices the standby signed
+(`cid: "standby"`) like the primary's. An empty key revokes it; with no valid note anything the standby signs is
+refused `not_delegated`. Nothing to set up on the client. The client announces `qnxc-1.4`; older clients get no
+task the standby signed. Code: `tools/client_dr.py`. Sheets: `C17`. Protocol: `references/protocol.md` section 12.
 
 ## Troubleshooting (symptom -> command -> fix)
 

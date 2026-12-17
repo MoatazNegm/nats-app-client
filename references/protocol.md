@@ -297,3 +297,68 @@ The master app makes ONE files repo per send (`f-<hex32>`, branch `files`) and d
 sent the status `files_received` (also on withdraw, refusal or expiry, and a sweep each 60 s). The client app
 fetches it, checks every file's sha256 and size, then sends `files_received`; a fetch or check that fails ends the
 task `blocked` with the finding `files_fetch_failed`. (The skills never make or fetch a files repo.)
+
+## 12. A standby master: disaster recovery (1.4.0)
+
+A tenant may have a second master, the STANDBY, somewhere else. It waits while the PRIMARY answers, takes over when
+the primary is silent, and hands back when the primary returns. Both masters dial out only; the broker is the
+referee. A tenant with no standby works exactly as before.
+
+Seats and keys:
+- The standby has its OWN key (never a copy of the primary's seed). Its envelopes carry `cid: "standby"`; the
+  primary's carry `cid: "master"`.
+- The broker owner registers the standby's public key: `./run.sh tenant standby ID --pub UKEY` (`dr.json` in the
+  broker root, public keys only; `--remove` while the primary is active). The standby connects as a master user of
+  the tenant (publish `qnx.m.>`, subscribe `qnx.b.>`, `_INBOX.m.>`). A key list never names it.
+- Clients learn the standby's key only from a DELEGATION NOTE the primary signs: kind `delegation`,
+  `{standby_public_key, serial}`, cid `master`, valid one year. The broker hands the newest note out in the answer
+  to every announce and sends it at once on `qnx.c.<cid>.down.delegation`. A client keeps the note with the highest
+  serial (`delegation.json`); an empty key revokes. With no valid note a client refuses anything the standby signs
+  with `not_delegated`. Clients before 1.4 (`qnxc-1.0` to `qnxc-1.3`) are never given a task the standby signed.
+
+Subjects (master to broker, each answered):
+| subject | kind | data | who |
+|---|---|---|---|
+| `qnx.m.dr.lease` | `lease` | `{last_n, mirror_upto}` | both seats, every `QNX_DR_LEASE_EVERY` s (5) |
+| `qnx.m.dr.takeover` | `takeover` | `{term, force}` | the follower |
+| `qnx.m.dr.handover` | `handover` | `{to, term, why, force}` | the active master (`why`: `failback` or `handover`) |
+| `qnx.m.dr.delegate` | `delegation` | `{standby_public_key, serial}` | the primary only |
+
+The lease answer: `{ok, dr, seat, active, term, you_active, failover_ok, lag {events, mirror}, behind,
+peer {seen_ago, steady, lag}, epoch, low, next, mirror_next, mirror_low, list_version, paused, delegation}`.
+
+The term: the broker keeps `{active, term}` in its state and writes it BEFORE it answers. A takeover or handover
+names the term it saw; a different term is refused `term_mismatch` (compare and set). Each switch adds one to the
+term and emits the event `master.switched {from, to, term, why}` (`why`: `lease_lost`, `forced`, `failback`,
+`handover`).
+
+Failover: a takeover is refused `active_alive` while the active master was heard within `QNX_DR_FAILOVER_AFTER`
+seconds (60), within that time after the broker started, or within `QNX_DR_MIN_SWITCH_GAP` seconds (300) of the last
+switch; it is refused `not_caught_up` while the follower has not taken every event. `force` (the operator's `master_dr.py takeover --force`) skips the
+checks. A master that gets no lease answer for `QNX_DR_SELF_FENCE` seconds (45) fences itself: it changes nothing
+until the broker answers again.
+
+Failback: with `QNX_DR_FAILBACK=auto` (the default) the active standby hands back when the primary has been heard
+without a break for `QNX_DR_FAILBACK_HOLD` seconds (600) and has taken every event. With `manual` the operator runs
+`master_dr.py failback` on the standby. A handover is refused `peer_not_ready` unless `force`.
+
+Fencing at the broker: from the FOLLOWER the broker takes only `lease`, `takeover`, `ack`, `delegation`, a key list
+that only removes keys, and `pause: true`; anything else is refused `not_active`. The master's own tools refuse the
+same locally while the master follows.
+
+Events: every event goes to both masters. An event is dropped only when BOTH have acknowledged it. A follower away
+longer than `QNX_DR_FOLLOWER_KEEP` seconds (3600) or more than `QNX_DR_FOLLOWER_CAP` events (5000) behind is left
+behind: the broker emits `standby.behind` once and drops on the active master's word alone. The follower takes
+register events and task events, defers results (they are judged by the active master; up to 2000 are kept and
+handled at a takeover) and drops status events.
+
+The mirror: when the active master's `keys`, `task`, `withdraw`, `pause` or `notice` is taken, the broker sends a
+copy to the other seat on `qnx.b.dr.mirror.<seat>`: `{m, to, kind, env}`, numbered per receiving seat from 1. The
+receiver checks the other master's signature as of its `issued_at`, applies it in order and acknowledges with
+`mirror_upto` in its `ack` and `lease`. A gap is filled by an `ack` with `resend: true`. A record over the size rule
+travels as `kind: too_large` with no envelope. Task files and the gold answer are NOT mirrored: a mirrored task has
+`gold: false`, `expected: null`. Records the broker no longer holds are reported as `dr.mirror_lost`: copy a new
+snapshot (`master_dr.py export FILE` on the primary, `import FILE` on the follower; never keys or seeds).
+
+Out of scope: the broker itself is still one machine (decision 5); mirror records travel through the broker
+unencrypted (decision 11), and both master users of a tenant can read `_INBOX.m.>` and `qnx.b.>`.
