@@ -336,7 +336,9 @@ Failover: a takeover is refused `active_alive` while the active master was heard
 seconds (60), within that time after the broker started, or within `QNX_DR_MIN_SWITCH_GAP` seconds (300) of the last
 switch; it is refused `not_caught_up` while the follower has not taken every event. `force` (the operator's `master_dr.py takeover --force`) skips the
 checks. A master that gets no lease answer for `QNX_DR_SELF_FENCE` seconds (45) fences itself: it changes nothing
-until the broker answers again.
+until the broker answers again. The same holds when its own lease went stale without the loop noticing (a process
+that was held, a host that was cut off and comes back): every event that arrives before the next lease answer is
+handled as a follower handles it (results wait), and a result the other master already judged is never judged again.
 
 Failback: with `QNX_DR_FAILBACK=auto` (the default) the active standby hands back when the primary has been heard
 without a break for `QNX_DR_FAILBACK_HOLD` seconds (600) and has taken every event. With `manual` the operator runs
